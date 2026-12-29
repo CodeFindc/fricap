@@ -1,8 +1,8 @@
 //! Real Android Frida Core DevKit backend (`libfrida-core.a`).
 //!
-//! Runs GLib's `GMainLoop` and synchronous Frida operations on a dedicated OS
-//! thread so Tokio async workers are never blocked and GLib signal callbacks
-//! always run in a predictable thread context.
+//! Runs synchronous Frida operations on a dedicated OS thread so Tokio async
+//! workers are never blocked, while Frida's internal GLib worker thread
+//! dispatches signal callbacks (`message`, `detached`, `child-added`).
 
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
@@ -181,6 +181,40 @@ unsafe extern "C" fn on_session_detached(
         pid: ctx.pid,
         reason: reason_str.to_string(),
     });
+}
+
+struct ChildAddedCallbackCtx {
+    child_tx: std::sync::mpsc::Sender<(u32, String)>,
+}
+
+unsafe extern "C" fn drop_child_ctx(data: *mut c_void, _closure: *mut c_void) {
+    if !data.is_null() {
+        drop(Box::from_raw(data as *mut ChildAddedCallbackCtx));
+    }
+}
+
+unsafe extern "C" fn on_child_added(
+    _device: *mut FridaDevice,
+    child: *mut FridaChild,
+    user_data: gpointer,
+) {
+    if user_data.is_null() || child.is_null() {
+        return;
+    }
+    let ctx = &*(user_data as *const ChildAddedCallbackCtx);
+    let pid = frida_child_get_pid(child);
+    let id_ptr = frida_child_get_identifier(child);
+    let ident = if !id_ptr.is_null() {
+        CStr::from_ptr(id_ptr).to_string_lossy().into_owned()
+    } else {
+        let path_ptr = frida_child_get_path(child);
+        if !path_ptr.is_null() {
+            CStr::from_ptr(path_ptr).to_string_lossy().into_owned()
+        } else {
+            format!("child-{pid}")
+        }
+    };
+    let _ = ctx.child_tx.send((pid, ident));
 }
 
 fn take_gerror(err: *mut GError) -> anyhow::Error {
@@ -418,7 +452,28 @@ fn run_frida_session(
         let anti_reply = anti_reply_json(options.agent.anti_root);
         let msg_sig = CString::new("message")?;
         let det_sig = CString::new("detached")?;
+        let (child_tx, child_rx) = std::sync::mpsc::channel::<(u32, String)>();
+        let mut child_handler_id: libc::c_ulong = 0;
+
+        // Connect `child-added` BEFORE enabling child gating on any session so forked
+        // subprocesses (e.g. WebView, renderer, push services) are never left permanently suspended.
+        if options.child_gating {
+            let child_sig = CString::new("child-added")?;
+            let cctx = Box::into_raw(Box::new(ChildAddedCallbackCtx { child_tx }));
+            child_handler_id = g_signal_connect_data(
+                device as gpointer,
+                child_sig.as_ptr(),
+                Some(std::mem::transmute::<usize, unsafe extern "C" fn()>(
+                    on_child_added as *const () as usize,
+                )),
+                cctx as gpointer,
+                Some(drop_child_ctx),
+                G_CONNECT_DEFAULT,
+            );
+        }
+
         let mut attachments: Vec<ActiveAttachment> = Vec::new();
+        let mut attach_error: Option<anyhow::Error> = None;
 
         for pid in target_pids {
             let mut aerr: *mut GError = ptr::null_mut();
@@ -430,7 +485,9 @@ fn run_frida_session(
                 &mut aerr,
             );
             if !aerr.is_null() || session.is_null() {
-                warn!(pid, error = %take_gerror(aerr), "attach failed for pid");
+                let err_val = take_gerror(aerr);
+                warn!(pid, error = %err_val, "attach failed for pid");
+                attach_error = Some(err_val);
                 continue;
             }
 
@@ -478,7 +535,7 @@ fn run_frida_session(
             }
 
             // 2. Load main friTap agent (QJS runtime)
-            let main_script = create_and_load_script(
+            let main_script = match create_and_load_script(
                 session,
                 "fritap_agent",
                 &agent_js,
@@ -488,7 +545,22 @@ fn run_frida_session(
                 &options.agent,
                 &ctrl,
                 &tx,
-            )?;
+            ) {
+                Ok(sc) => sc,
+                Err(e) => {
+                    for sc in scripts {
+                        frida_unref(sc as gpointer);
+                    }
+                    let mut derr: *mut GError = ptr::null_mut();
+                    frida_session_detach_sync(session, ptr::null_mut(), &mut derr);
+                    if !derr.is_null() {
+                        let _ = take_gerror(derr);
+                    }
+                    frida_unref(session as gpointer);
+                    attach_error = Some(e);
+                    continue;
+                }
+            };
             scripts.push(main_script);
 
             // 3. Optional memory-scan agent
@@ -523,9 +595,20 @@ fn run_frida_session(
         }
 
         if attachments.is_empty() {
+            // Never leave a freshly spawned app suspended on error.
+            for pid in spawned_pids {
+                let mut rerr: *mut GError = ptr::null_mut();
+                frida_device_resume_sync(device, pid, ptr::null_mut(), &mut rerr);
+                if !rerr.is_null() {
+                    let _ = take_gerror(rerr);
+                }
+            }
+            if child_handler_id != 0 {
+                g_signal_handler_disconnect(device as gpointer, child_handler_id);
+            }
             frida_unref(device as gpointer);
             frida_unref(manager as gpointer);
-            return Err(anyhow!("failed to attach to any target PID"));
+            return Err(attach_error.unwrap_or_else(|| anyhow!("failed to attach to any target PID")));
         }
 
         // In spawn mode, wait for `agent_ready` (bounded) before resuming so startup handshakes are hooked.
@@ -540,11 +623,87 @@ fn run_frida_session(
             }
         }
 
-        // Wait until stop requested or all attached PIDs detached
+        // Wait until stop requested or all attached PIDs detached; actively attach & resume gated children.
         let start = Instant::now();
         let max_dur = options.duration_secs.map(Duration::from_secs);
         loop {
-            if stop_rx.recv_timeout(Duration::from_millis(250)).is_ok() {
+            while let Ok((child_pid, child_ident)) = child_rx.try_recv() {
+                if !ctrl.stop_requested.load(Ordering::SeqCst) {
+                    let mut cerr: *mut GError = ptr::null_mut();
+                    let csession = frida_device_attach_sync(
+                        device,
+                        child_pid,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut cerr,
+                    );
+                    if cerr.is_null() && !csession.is_null() {
+                        let dctx = Box::into_raw(Box::new(DetachedCallbackCtx {
+                            pid: child_pid,
+                            ctrl: Arc::clone(&ctrl),
+                            tx: tx.clone(),
+                        }));
+                        g_signal_connect_data(
+                            csession as gpointer,
+                            det_sig.as_ptr(),
+                            Some(std::mem::transmute::<usize, unsafe extern "C" fn()>(
+                                on_session_detached as *const () as usize,
+                            )),
+                            dctx as gpointer,
+                            Some(drop_detached_ctx),
+                            G_CONNECT_DEFAULT,
+                        );
+                        let mut cg_err: *mut GError = ptr::null_mut();
+                        frida_session_enable_child_gating_sync(csession, ptr::null_mut(), &mut cg_err);
+                        if !cg_err.is_null() {
+                            let _ = take_gerror(cg_err);
+                        }
+                        match create_and_load_script(
+                            csession,
+                            "fritap_agent",
+                            &agent_js,
+                            &msg_sig,
+                            &cfg_reply,
+                            &anti_reply,
+                            &options.agent,
+                            &ctrl,
+                            &tx,
+                        ) {
+                            Ok(sc) => {
+                                ctrl.attached_pids.lock().push(child_pid);
+                                let _ = tx.send(SessionRuntimeEvent::ProcessAttached {
+                                    pid: child_pid,
+                                    name: child_ident.clone(),
+                                });
+                                attachments.push(ActiveAttachment {
+                                    _pid: child_pid,
+                                    session: csession,
+                                    scripts: vec![sc],
+                                });
+                            }
+                            Err(e) => {
+                                debug!(pid = child_pid, error = %e, "child agent load failed; resuming child unhooked");
+                                let mut derr: *mut GError = ptr::null_mut();
+                                frida_session_detach_sync(csession, ptr::null_mut(), &mut derr);
+                                if !derr.is_null() {
+                                    let _ = take_gerror(derr);
+                                }
+                                frida_unref(csession as gpointer);
+                            }
+                        }
+                    } else if !cerr.is_null() {
+                        debug!(pid = child_pid, error = %take_gerror(cerr), "child attach failed; resuming child");
+                    }
+                }
+                // Always resume gated child process so it is never left frozen.
+                let mut rerr: *mut GError = ptr::null_mut();
+                frida_device_resume_sync(device, child_pid, ptr::null_mut(), &mut rerr);
+                if !rerr.is_null() {
+                    debug!(pid = child_pid, error = %take_gerror(rerr), "child resume warning");
+                }
+            }
+
+            if stop_rx.recv_timeout(Duration::from_millis(80)).is_ok() {
                 break;
             }
             if ctrl.stop_requested.load(Ordering::SeqCst) {
@@ -558,6 +717,18 @@ fn run_frida_session(
             if ctrl.attached_pids.lock().is_empty() {
                 break;
             }
+        }
+
+        // Resume any remaining gated children queued right before shutdown.
+        while let Ok((child_pid, _)) = child_rx.try_recv() {
+            let mut rerr: *mut GError = ptr::null_mut();
+            frida_device_resume_sync(device, child_pid, ptr::null_mut(), &mut rerr);
+            if !rerr.is_null() {
+                let _ = take_gerror(rerr);
+            }
+        }
+        if child_handler_id != 0 {
+            g_signal_handler_disconnect(device as gpointer, child_handler_id);
         }
 
         // Graceful teardown: call `gracefulDetach` RPC first, wait briefly, then unload & detach.

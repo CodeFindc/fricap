@@ -20,6 +20,12 @@ export const SessionsPage: React.FC<Props> = ({
   const handleExport = async (id: string, format: string) => {
     try {
       if (isKernelSU()) {
+        if (format === 'keylog' || format === 'pcapng' || format === 'har') {
+          const ok = window.confirm(
+            `安全提示：${format.toUpperCase()} 文件可能包含 TLS 解密密钥或认证令牌。导出到共享目录 /sdcard/Download/friCap/ 后，手机上拥有存储权限的其他应用也可读取。\n\n确认继续导出吗？`,
+          );
+          if (!ok) return;
+        }
         const res = await apiRequest<{ path: string }>('POST', `/api/sessions/${id}/export`, {
           format,
           include_bodies: true,

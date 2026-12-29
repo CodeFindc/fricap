@@ -148,10 +148,101 @@ pub fn probe_pid_maps(pid: u32) -> Vec<String> {
     set.into_iter().collect()
 }
 
-/// Lightweight pure-Rust ZIP central-directory parser to list `.so` entries inside an APK
-/// without spawning external tools or pulling heavy zip dependencies.
+/// Lightweight pure-Rust ZIP central-directory parser that uses `Seek` to read only
+/// the EOCD tail (<= 65 KiB) and the Central Directory from disk — avoiding loading
+/// large 100+ MiB APKs into RAM.
+pub fn probe_apk_file(path: &Path) -> Vec<String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let Ok(mut file) = fs::File::open(path) else {
+        return Vec::new();
+    };
+    let Ok(file_len) = file.seek(SeekFrom::End(0)) else {
+        return Vec::new();
+    };
+    if file_len < 22 {
+        return Vec::new();
+    }
+
+    let tail_len = file_len.min(65557) as usize;
+    let tail_start = file_len - tail_len as u64;
+    if file.seek(SeekFrom::Start(tail_start)).is_err() {
+        return Vec::new();
+    }
+    let mut tail = vec![0u8; tail_len];
+    if file.read_exact(&mut tail).is_err() {
+        return Vec::new();
+    }
+
+    let eocd_sig = [0x50, 0x4b, 0x05, 0x06];
+    let mut eocd_pos = None;
+    for i in (0..=tail.len() - 22).rev() {
+        if tail[i..i + 4] == eocd_sig {
+            eocd_pos = Some(i);
+            break;
+        }
+    }
+    let Some(eocd) = eocd_pos else {
+        return Vec::new();
+    };
+    let total_entries = u16::from_le_bytes([tail[eocd + 10], tail[eocd + 11]]) as usize;
+    let cd_size = u32::from_le_bytes([
+        tail[eocd + 12],
+        tail[eocd + 13],
+        tail[eocd + 14],
+        tail[eocd + 15],
+    ]) as usize;
+    let cd_offset = u32::from_le_bytes([
+        tail[eocd + 16],
+        tail[eocd + 17],
+        tail[eocd + 18],
+        tail[eocd + 19],
+    ]) as u64;
+
+    // Cap Central Directory read to 16 MiB to protect against malformed APKs
+    if cd_size == 0 || cd_size > 16 * 1024 * 1024 || cd_offset + cd_size as u64 > file_len {
+        return Vec::new();
+    }
+    if file.seek(SeekFrom::Start(cd_offset)).is_err() {
+        return Vec::new();
+    }
+    let mut cd_buf = vec![0u8; cd_size];
+    if file.read_exact(&mut cd_buf).is_err() {
+        return Vec::new();
+    }
+    parse_central_directory_entries(&cd_buf, total_entries)
+}
+
+fn parse_central_directory_entries(cd: &[u8], total_entries: usize) -> Vec<String> {
+    let cd_sig = [0x50, 0x4b, 0x01, 0x02];
+    let mut pos = 0usize;
+    let mut out = BTreeSet::new();
+
+    for _ in 0..total_entries {
+        if pos + 46 > cd.len() || cd[pos..pos + 4] != cd_sig {
+            break;
+        }
+        let name_len = u16::from_le_bytes([cd[pos + 28], cd[pos + 29]]) as usize;
+        let extra_len = u16::from_le_bytes([cd[pos + 30], cd[pos + 31]]) as usize;
+        let comment_len = u16::from_le_bytes([cd[pos + 32], cd[pos + 33]]) as usize;
+        let name_start = pos + 46;
+        let name_end = name_start.saturating_add(name_len);
+        if name_end > cd.len() {
+            break;
+        }
+        if let Ok(name) = std::str::from_utf8(&cd[name_start..name_end]) {
+            if name.starts_with("lib/") && name.ends_with(".so") {
+                out.insert(name.to_string());
+            }
+        }
+        pos = name_end + extra_len + comment_len;
+    }
+
+    out.into_iter().collect()
+}
+
+/// Lightweight pure-Rust ZIP central-directory parser for in-memory bytes.
 pub fn probe_apk_bytes(bytes: &[u8]) -> Vec<String> {
-    // Search backward up to 65557 bytes for End of Central Directory (PK\x05\x06)
     let eocd_sig = [0x50, 0x4b, 0x05, 0x06];
     if bytes.len() < 22 {
         return Vec::new();
@@ -174,32 +265,10 @@ pub fn probe_apk_bytes(bytes: &[u8]) -> Vec<String> {
         bytes[eocd + 18],
         bytes[eocd + 19],
     ]) as usize;
-
-    let cd_sig = [0x50, 0x4b, 0x01, 0x02];
-    let mut pos = cd_offset;
-    let mut out = BTreeSet::new();
-
-    for _ in 0..total_entries {
-        if pos + 46 > bytes.len() || bytes[pos..pos + 4] != cd_sig {
-            break;
-        }
-        let name_len = u16::from_le_bytes([bytes[pos + 28], bytes[pos + 29]]) as usize;
-        let extra_len = u16::from_le_bytes([bytes[pos + 30], bytes[pos + 31]]) as usize;
-        let comment_len = u16::from_le_bytes([bytes[pos + 32], bytes[pos + 33]]) as usize;
-        let name_start = pos + 46;
-        let name_end = name_start.saturating_add(name_len);
-        if name_end > bytes.len() {
-            break;
-        }
-        if let Ok(name) = std::str::from_utf8(&bytes[name_start..name_end]) {
-            if name.starts_with("lib/") && name.ends_with(".so") {
-                out.insert(name.to_string());
-            }
-        }
-        pos = name_end + extra_len + comment_len;
+    if cd_offset >= bytes.len() {
+        return Vec::new();
     }
-
-    out.into_iter().collect()
+    parse_central_directory_entries(&bytes[cd_offset..], total_entries)
 }
 
 /// Probes an installed Android package by inspecting `/proc/<pid>/maps` (if running)
@@ -212,16 +281,8 @@ pub fn probe_package_installed(package: &str, running_pids: Vec<u32>, apk_paths:
         }
     }
     for path in apk_paths {
-        let p = Path::new(path);
-        if let Ok(meta) = fs::metadata(p) {
-            // Avoid reading giant multi-GB game APKs entirely into RAM.
-            if meta.len() <= 128 * 1024 * 1024 {
-                if let Ok(data) = fs::read(p) {
-                    for lib in probe_apk_bytes(&data) {
-                        libs.insert(lib);
-                    }
-                }
-            }
+        for lib in probe_apk_file(Path::new(path)) {
+            libs.insert(lib);
         }
     }
     let lib_vec: Vec<String> = libs.into_iter().collect();

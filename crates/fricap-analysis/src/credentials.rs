@@ -205,18 +205,19 @@ pub fn scan_flow(flow: &Flow, show_values: bool) -> Vec<Finding> {
     }
 
     // 2. Scan request & response bodies with SIMD Aho-Corasick + targeted regexes
+    //    (skipping binary media/archives and bounding scan size to 256 KiB).
     let mut surfaces: Vec<(&str, String)> = Vec::new();
     if let Some(ref req) = flow.request {
-        if !req.body.is_empty() {
-            surfaces.push(("request.body", String::from_utf8_lossy(&req.body).into_owned()));
+        if let Some(txt) = crate::extract_scannable_body(&req.body, &req.content_type) {
+            surfaces.push(("request.body", txt));
         }
         if let Some(auth) = req.headers.get("authorization") {
             surfaces.push(("request.header.authorization", auth.clone()));
         }
     }
     if let Some(ref resp) = flow.response {
-        if !resp.body.is_empty() {
-            surfaces.push(("response.body", String::from_utf8_lossy(&resp.body).into_owned()));
+        if let Some(txt) = crate::extract_scannable_body(&resp.body, &resp.content_type) {
+            surfaces.push(("response.body", txt));
         }
     }
 

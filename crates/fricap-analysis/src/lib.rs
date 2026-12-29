@@ -15,6 +15,38 @@ pub use canary::{CanaryHit, CanaryQuery, find_canary_values};
 pub use diff::{DiffReport, diff_flows};
 pub use digest::{DigestReport, build_digest};
 
+/// Upper bound on text-scanned body bytes per request/response to keep mobile CPU/RAM bounded.
+pub const MAX_SCAN_BODY_BYTES: usize = 256 * 1024;
+
+/// Returns true for obviously binary media/archive content types that should not
+/// be converted to UTF-8 strings and scanned with regexes.
+pub fn is_binary_content_type(ct: &str) -> bool {
+    let lower = ct.to_ascii_lowercase();
+    let mime = lower.split(';').next().unwrap_or("").trim();
+    mime.starts_with("image/")
+        || mime.starts_with("video/")
+        || mime.starts_with("audio/")
+        || mime.starts_with("font/")
+        || matches!(
+            mime,
+            "application/octet-stream"
+                | "application/zip"
+                | "application/gzip"
+                | "application/pdf"
+                | "application/wasm"
+                | "application/vnd.android.package-archive"
+        )
+}
+
+/// Safely extracts a bounded UTF-8-lossy text slice for passive regex scanning.
+pub fn extract_scannable_body(body: &[u8], content_type: &str) -> Option<String> {
+    if body.is_empty() || is_binary_content_type(content_type) {
+        return None;
+    }
+    let slice = &body[..body.len().min(MAX_SCAN_BODY_BYTES)];
+    Some(String::from_utf8_lossy(slice).into_owned())
+}
+
 #[derive(Debug, Clone)]
 pub struct AnalysisOptions {
     pub show_values: bool,

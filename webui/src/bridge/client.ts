@@ -1,9 +1,10 @@
 /**
  * Dual-mode bridge:
  * 1. Inside KernelSU / KernelSU-Next / APatch WebView (`window.ksu` present):
- *    Talks to root-only `0600` Unix Domain Socket via `/data/adb/modules/fricap/bin/fricapctl`
- *    using `ksu.exec` (RPC) and `ksu.spawn` (JSONL live stream) — zero open TCP ports
- *    and zero HTTPS Mixed Content errors on `https://mui.kernelsu.org`.
+ *    Talks to root-only `0600` Unix Domain Socket via `/data/adb/modules/fricap/bin/fricap`
+ *    using `ksu.exec` (RPC, with stdin piping for large bodies) and a singleton
+ *    `ksu.spawn` JSONL live stream — zero open TCP ports, zero Mixed Content errors,
+ *    and guaranteed cleanup of stream child processes.
  * 2. In regular browsers (`adb forward` or `fricap dev-server`):
  *    Falls back to standard `fetch` + `WebSocket`.
  */
@@ -26,6 +27,7 @@ declare global {
 
 const CTL_BIN = '/data/adb/modules/fricap/bin/fricap ctl';
 const SOCK_PATH = '/data/adb/fricap/run/fricapd.sock';
+const STREAM_PID_FILE = '/data/adb/fricap/run/webui_stream.pid';
 
 let cbCounter = 0;
 
@@ -86,11 +88,24 @@ export async function apiRequest<T = unknown>(
   body?: unknown,
 ): Promise<T> {
   if (isKernelSU()) {
-    const parts = [CTL_BIN, '--socket', SOCK_PATH, 'call', method.toUpperCase(), shellQuote(path)];
+    const upper = method.toUpperCase();
+    let cmd: string;
     if (body !== undefined) {
-      parts.push(shellQuote(JSON.stringify(body)));
+      const jsonStr = JSON.stringify(body);
+      if (jsonStr.length > 16384) {
+        // Pipe large payloads via stdin heredoc to avoid hitting Android ARG_MAX
+        let delim = `__FRICAP_EOF_${Date.now()}__`;
+        while (jsonStr.includes(delim)) {
+          delim += '_X';
+        }
+        cmd = `${CTL_BIN} --socket ${SOCK_PATH} call ${upper} ${shellQuote(path)} - <<'${delim}'\n${jsonStr}\n${delim}`;
+      } else {
+        cmd = `${CTL_BIN} --socket ${SOCK_PATH} call ${upper} ${shellQuote(path)} ${shellQuote(jsonStr)}`;
+      }
+    } else {
+      cmd = `${CTL_BIN} --socket ${SOCK_PATH} call ${upper} ${shellQuote(path)}`;
     }
-    const res = await ksuExec(parts.join(' '));
+    const res = await ksuExec(cmd);
     if (res.errno !== 0) {
       throw new Error(res.stderr.trim() || `fricapctl exited with ${res.errno}`);
     }
@@ -98,7 +113,11 @@ export async function apiRequest<T = unknown>(
     if (!trimmed) {
       return {} as T;
     }
-    return JSON.parse(trimmed) as T;
+    const parsed = JSON.parse(trimmed);
+    if (parsed && parsed.ok === false && parsed.error) {
+      throw new Error(parsed.error);
+    }
+    return parsed as T;
   }
 
   const resp = await fetch(path, {
@@ -133,7 +152,6 @@ export async function listInstalledPackages(): Promise<
         uid?: number;
         error?: string;
       }>;
-      // Merge running PIDs from daemon
       let runningMap: Record<string, number[]> = {};
       try {
         const daemonPkgs = await apiRequest<{ packages: Array<{ packageName: string; pids: number[] }> }>(
@@ -174,7 +192,35 @@ export function getAppIconUrl(packageName: string): string | null {
   return null;
 }
 
-export function subscribeEvents(onEvent: (ev: { event: string; data: unknown }) => void): () => void {
+// Singleton event stream manager to prevent leaking multiple `ksu.spawn` child processes
+type EventHandler = (ev: { event: string; data: unknown }) => void;
+const streamListeners = new Set<EventHandler>();
+let streamActive = false;
+let streamTeardown: (() => void) | null = null;
+
+function stopKsuStreamProcess(): void {
+  if (!isKernelSU()) return;
+  void ksuExec(
+    `if [ -f ${STREAM_PID_FILE} ]; then P="$(cat ${STREAM_PID_FILE} 2>/dev/null)"; ` +
+      `if [ -n "$P" ] && [ -r "/proc/$P/cmdline" ] && tr '\\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -q "fricap"; then ` +
+      `kill -TERM "$P" 2>/dev/null || true; fi; rm -f ${STREAM_PID_FILE}; fi`,
+  );
+}
+
+function ensureStreamStarted(): void {
+  if (streamActive) return;
+  streamActive = true;
+
+  const dispatch = (ev: { event: string; data: unknown }) => {
+    for (const fn of streamListeners) {
+      try {
+        fn(ev);
+      } catch {
+        /* ignore listener error */
+      }
+    }
+  };
+
   if (isKernelSU() && window.ksu?.spawn) {
     const cbName = `__fricap_stream_${Date.now()}_${++cbCounter}`;
     let buffer = '';
@@ -188,7 +234,7 @@ export function subscribeEvents(onEvent: (ev: { event: string; data: unknown }) 
             const trimmed = line.trim();
             if (!trimmed) continue;
             try {
-              onEvent(JSON.parse(trimmed));
+              dispatch(JSON.parse(trimmed));
             } catch {
               /* ignore partial */
             }
@@ -199,19 +245,28 @@ export function subscribeEvents(onEvent: (ev: { event: string; data: unknown }) 
       emit: () => {},
     };
     window[cbName] = obj;
+    // Replace any previous stale stream child and record PID so cleanup can terminate it cleanly
+    const wrapperScript =
+      `if [ -f ${STREAM_PID_FILE} ]; then OLD="$(cat ${STREAM_PID_FILE} 2>/dev/null)"; ` +
+      `if [ -n "$OLD" ] && [ -r "/proc/$OLD/cmdline" ] && tr '\\0' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q "fricap"; then ` +
+      `kill -TERM "$OLD" 2>/dev/null || true; fi; fi; ` +
+      `echo $$ > ${STREAM_PID_FILE}; ` +
+      `exec /data/adb/modules/fricap/bin/fricap ctl --socket ${SOCK_PATH} stream`;
     try {
-      window.ksu.spawn(
-        '/data/adb/modules/fricap/bin/fricap',
-        JSON.stringify(['ctl', '--socket', SOCK_PATH, 'stream']),
-        '{}',
-        cbName,
-      );
+      window.ksu.spawn('/system/bin/sh', JSON.stringify(['-c', wrapperScript]), '{}', cbName);
     } catch {
       /* ignore */
     }
-    return () => {
+    const onUnload = () => stopKsuStreamProcess();
+    window.addEventListener('pagehide', onUnload);
+    streamTeardown = () => {
+      window.removeEventListener('pagehide', onUnload);
       delete window[cbName];
+      stopKsuStreamProcess();
+      streamActive = false;
+      streamTeardown = null;
     };
+    return;
   }
 
   // Browser WebSocket fallback
@@ -219,12 +274,25 @@ export function subscribeEvents(onEvent: (ev: { event: string; data: unknown }) 
   const ws = new WebSocket(`${proto}//${location.host}/api/ws`);
   ws.onmessage = (e) => {
     try {
-      onEvent(JSON.parse(e.data));
+      dispatch(JSON.parse(e.data));
     } catch {
       /* ignore */
     }
   };
-  return () => {
+  streamTeardown = () => {
     ws.close();
+    streamActive = false;
+    streamTeardown = null;
+  };
+}
+
+export function subscribeEvents(onEvent: EventHandler): () => void {
+  streamListeners.add(onEvent);
+  ensureStreamStarted();
+  return () => {
+    streamListeners.delete(onEvent);
+    if (streamListeners.size === 0 && streamTeardown) {
+      streamTeardown();
+    }
   };
 }

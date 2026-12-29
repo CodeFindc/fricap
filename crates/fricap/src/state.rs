@@ -1,7 +1,9 @@
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::fs::{self, File};
+use std::io::{BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
@@ -129,6 +131,7 @@ pub struct ActiveCapture {
     pub collector: FlowCollector,
     pub keylogs: Vec<String>,
     pub keylog_dedup: BTreeSet<String>,
+    pub keylog_writer: Option<BufWriter<File>>,
     pub findings: Vec<Finding>,
     pub findings_by_flow: BTreeMap<String, Vec<Finding>>,
     pub console_logs: Vec<(String, String)>,
@@ -137,7 +140,35 @@ pub struct ActiveCapture {
     pub tcpdump_child: Option<std::process::Child>,
     pub session_dir: PathBuf,
     pub raw_pcap_path: Option<PathBuf>,
+    pub last_notify_at: Option<Instant>,
 }
+
+pub enum DownloadArtifact {
+    File { filename: String, path: PathBuf },
+    Bytes { filename: String, bytes: Vec<u8> },
+}
+
+const MAX_CACHED_SESSIONS: usize = 3;
+
+/// Core Android OS processes that must never be casually spawned or injected
+/// because crashing/detaching them can trigger a system UI restart or soft reboot.
+const PROTECTED_SYSTEM_PROCESSES: &[&str] = &[
+    "init",
+    "zygote",
+    "zygote64",
+    "system_server",
+    "android",
+    "com.android.systemui",
+    "com.android.phone",
+    "surfaceflinger",
+    "servicemanager",
+    "hwservicemanager",
+    "vndservicemanager",
+    "vold",
+    "netd",
+    "adbd",
+    "lmkd",
+];
 
 #[derive(Clone)]
 pub struct AppState {
@@ -149,6 +180,7 @@ pub struct AppState {
     pub attribution: Arc<AttributionEngine>,
     pub active: Arc<RwLock<Option<ActiveCapture>>>,
     pub cached_sessions: Arc<RwLock<BTreeMap<String, LoadedSession>>>,
+    pub cached_session_order: Arc<RwLock<VecDeque<String>>>,
     pub events_tx: broadcast::Sender<StreamEvent>,
     pub backend: Option<Arc<dyn CaptureBackend>>,
 }
@@ -181,7 +213,7 @@ impl AppState {
                 .unwrap_or_default()
         } else {
             let def = AppSettings::default();
-            let _ = fs::write(&settings_path, serde_json::to_string_pretty(&def).unwrap_or_default());
+            let _ = write_private_file(&settings_path, serde_json::to_string_pretty(&def).unwrap_or_default().as_bytes());
             def
         };
 
@@ -204,6 +236,7 @@ impl AppState {
             attribution: Arc::new(attribution),
             active: Arc::new(RwLock::new(None)),
             cached_sessions: Arc::new(RwLock::new(BTreeMap::new())),
+            cached_session_order: Arc::new(RwLock::new(VecDeque::new())),
             events_tx,
             backend,
         })
@@ -211,9 +244,59 @@ impl AppState {
 
     pub fn save_settings(&self, new_settings: AppSettings) -> Result<()> {
         let path = self.data_dir.join("config.json");
-        fs::write(&path, serde_json::to_string_pretty(&new_settings)?)?;
+        write_private_file(&path, serde_json::to_string_pretty(&new_settings)?.as_bytes())?;
         *self.settings.write() = new_settings;
         Ok(())
+    }
+
+    /// Resolves the bundled Android `tcpdump` binary without requiring symlinks
+    /// inside potentially read-only module directories.
+    pub fn resolve_tcpdump_binary(&self) -> Option<PathBuf> {
+        let candidates = [
+            self.assets_dir.join("tcpdump_arm64_android"),
+            self.assets_dir
+                .parent()
+                .and_then(|p| p.parent())
+                .map(|m| m.join("bin/tcpdump"))
+                .unwrap_or_default(),
+            PathBuf::from("/data/adb/modules/fricap/bin/tcpdump"),
+        ];
+        candidates.into_iter().find(|p| !p.as_os_str().is_empty() && p.exists())
+    }
+
+    fn cache_session_lru(&self, session_id: String, session: LoadedSession) {
+        let mut map = self.cached_sessions.write();
+        let mut order = self.cached_session_order.write();
+        order.retain(|id| id != &session_id);
+        order.push_back(session_id.clone());
+        map.insert(session_id, session);
+        while map.len() > MAX_CACHED_SESSIONS {
+            if let Some(oldest) = order.pop_front() {
+                map.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn enforce_max_saved_sessions(&self) {
+        let limit = self.settings.read().max_saved_sessions.max(1);
+        let active_id = self.active.read().as_ref().map(|a| a.meta.id.clone());
+        let sessions = self.list_sessions();
+        let mut kept = 0usize;
+        for s in sessions {
+            if active_id.as_deref() == Some(s.id.as_str()) || s.state == "running" {
+                continue;
+            }
+            kept += 1;
+            if kept > limit {
+                if let Ok(dir) = self.session_dir_safe(&s.id) {
+                    let _ = fs::remove_dir_all(dir);
+                    self.cached_sessions.write().remove(&s.id);
+                    self.cached_session_order.write().retain(|id| id != &s.id);
+                }
+            }
+        }
     }
 
     pub fn load_agent_js(&self) -> Result<String> {
@@ -361,7 +444,7 @@ impl AppState {
             keylogs: keylogs.clone(),
         };
 
-        self.cached_sessions.write().insert(
+        self.cache_session_lru(
             session_id.to_string(),
             LoadedSession {
                 meta,
@@ -390,6 +473,29 @@ impl AppState {
             return Err(anyhow!("已有正在运行的抓包会话，请先停止当前会话"));
         }
 
+        let target_trimmed = opts.target_package.trim().to_string();
+        if is_protected_system_target(&target_trimmed)
+            || opts
+                .also_packages
+                .iter()
+                .any(|p| is_protected_system_target(p.trim()))
+        {
+            return Err(anyhow!(
+                "安全保护：禁止对系统核心进程（{}）执行抓包注入，以免引发系统界面重启或不稳定",
+                target_trimmed
+            ));
+        }
+
+        // Validate optional tcpdump arguments upfront before creating session artifacts
+        if opts.enable_tcpdump {
+            if let Some(ref iface) = opts.tcpdump_interface {
+                validate_tcpdump_interface(iface)?;
+            }
+            if let Some(ref bpf) = opts.tcpdump_bpf {
+                validate_tcpdump_bpf(bpf)?;
+            }
+        }
+
         let session_id = format!(
             "{}-{}",
             Utc::now().format("%Y%m%d-%H%M%S"),
@@ -397,6 +503,7 @@ impl AppState {
         );
         let sdir = self.data_dir.join("sessions").join(&session_id);
         fs::create_dir_all(&sdir)?;
+        set_private_dir_perms(&sdir);
 
         // Inject default_patterns.json when user didn't supply custom patterns and Flutter/Cronet preset is used
         if opts.agent.patterns.is_none()
@@ -435,20 +542,19 @@ impl AppState {
 
         let tap_writer = TapWriter::create(sdir.join("capture.tap"), &opts.target_package, started_at).ok();
 
-        // Optional tcpdump full packet capture sidecar
+        // Optional tcpdump full packet capture sidecar (with strict argument validation)
         let mut tcpdump_child = None;
         let mut raw_pcap_path = None;
         if opts.enable_tcpdump {
-            let tcpdump_bin = self.assets_dir.join("tcpdump_arm64_android");
-            let bin_to_use = if tcpdump_bin.exists() {
-                tcpdump_bin
-            } else {
-                PathBuf::from("tcpdump")
-            };
+            let bin_to_use = self
+                .resolve_tcpdump_binary()
+                .unwrap_or_else(|| PathBuf::from("tcpdump"));
             let pcap_out = sdir.join("raw.pcap");
-            let iface = opts.tcpdump_interface.as_deref().unwrap_or("any");
+            let iface = opts.tcpdump_interface.as_deref().unwrap_or("any").trim();
+            validate_tcpdump_interface(iface)?;
             let mut cmd = std::process::Command::new(bin_to_use);
-            cmd.arg("-i")
+            cmd.env("POSIXLY_CORRECT", "1")
+                .arg("-i")
                 .arg(iface)
                 .arg("-s")
                 .arg("0")
@@ -462,8 +568,10 @@ impl AppState {
                     String::new()
                 }
             });
-            if !bpf.is_empty() {
-                cmd.arg(bpf);
+            let bpf_trimmed = bpf.trim();
+            if !bpf_trimmed.is_empty() {
+                validate_tcpdump_bpf(bpf_trimmed)?;
+                cmd.arg("--").arg(bpf_trimmed);
             }
             match cmd.spawn() {
                 Ok(child) => {
@@ -500,8 +608,13 @@ impl AppState {
             None
         };
 
-        let mut collector = FlowCollector::new();
+        let max_flows = self.settings.read().max_flows_in_memory;
+        let mut collector = FlowCollector::with_max_flows(max_flows);
         collector.package_name = opts.target_package.clone();
+
+        let keylog_writer = create_private_append_file(&sdir.join("keys.log"))
+            .ok()
+            .map(|f| BufWriter::with_capacity(16 * 1024, f));
 
         *self.active.write() = Some(ActiveCapture {
             meta: meta.clone(),
@@ -509,6 +622,7 @@ impl AppState {
             collector,
             keylogs: Vec::new(),
             keylog_dedup: BTreeSet::new(),
+            keylog_writer,
             findings: Vec::new(),
             findings_by_flow: BTreeMap::new(),
             console_logs: Vec::new(),
@@ -517,6 +631,7 @@ impl AppState {
             tcpdump_child,
             session_dir: sdir,
             raw_pcap_path,
+            last_notify_at: None,
         });
 
         let state = self.clone();
@@ -581,20 +696,22 @@ impl AppState {
                             if let Some(ref mut tw) = act.tap_writer {
                                 let _ = tw.write_keylog(&line, ts);
                             }
-                            let _ = fs::OpenOptions::new()
-                                .create(true)
-                                .append(true)
-                                .open(act.session_dir.join("keys.log"))
-                                .and_then(|mut f| {
-                                    use std::io::Write;
-                                    writeln!(f, "{line}")
-                                });
+                            if let Some(ref mut kw) = act.keylog_writer {
+                                let _ = writeln!(kw, "{line}");
+                            }
                             let preview: String = line.chars().take(48).collect();
                             let _ = self.events_tx.send(StreamEvent::Keylog {
                                 count: act.keylogs.len(),
                                 preview,
                             });
-                            notify_meta = Some(act.meta.clone());
+                            if act
+                                .last_notify_at
+                                .map(|t| t.elapsed() >= Duration::from_secs(2))
+                                .unwrap_or(true)
+                            {
+                                act.last_notify_at = Some(Instant::now());
+                                notify_meta = Some(act.meta.clone());
+                            }
                         }
                     }
                     AgentEvent::Datalog(dl) => {
@@ -602,9 +719,11 @@ impl AppState {
                         for fid in updated_ids {
                             if let Some(flow) = act.collector.get_flow_mut(&fid) {
                                 self.attribution.enrich_flow(flow);
-                                let flow_clone = flow.clone();
-                                if live_analyze && !act.findings_by_flow.contains_key(&fid) && flow_clone.state == FlowState::Complete {
-                                    let fnd = analyze_flow(&flow_clone, &AnalysisOptions::default());
+                                if live_analyze
+                                    && !act.findings_by_flow.contains_key(&fid)
+                                    && flow.state == FlowState::Complete
+                                {
+                                    let fnd = analyze_flow(flow, &AnalysisOptions::default());
                                     if !fnd.is_empty() {
                                         flow.finding_count = fnd.len();
                                         flow.max_severity = fnd.iter().map(|x| x.severity).min_by_key(Severity::rank);
@@ -623,8 +742,16 @@ impl AppState {
                             }
                         }
                         act.meta.flow_count = act.collector.flow_count();
-                        act.meta.total_bytes = act.collector.flows().iter().map(Flow::total_bytes).sum();
-                        notify_meta = Some(act.meta.clone());
+                        // O(1) incremental byte total — avoids cloning all flows on every packet
+                        act.meta.total_bytes = act.collector.total_bytes();
+                        if act
+                            .last_notify_at
+                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                            .unwrap_or(true)
+                        {
+                            act.last_notify_at = Some(Instant::now());
+                            notify_meta = Some(act.meta.clone());
+                        }
                     }
                     AgentEvent::Lifecycle(lc) => {
                         let completed = act.collector.ingest_lifecycle(lc);
@@ -715,9 +842,7 @@ impl AppState {
         }
 
         if let Some(m) = notify_meta {
-            if m.flow_count % 5 == 1 {
-                self.update_android_notification(&m);
-            }
+            self.update_android_notification(&m);
         }
         if let Some(reason) = stop_reason {
             let _ = self.finalize_active(&reason);
@@ -752,18 +877,30 @@ impl AppState {
             let _ = child.wait();
         }
 
+        if let Some(ref mut kw) = act.keylog_writer {
+            let _ = kw.flush();
+        }
+        act.keylog_writer = None;
+
         act.collector.finalize_all();
         let mut flows = act.collector.flows();
         for f in &mut flows {
             self.attribution.enrich_flow(f);
         }
 
-        // Run full analysis across all finalized flows
-        let all_findings = analyze_flows(&flows, &AnalysisOptions::default());
-        let mut fbf: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
-        for f in &all_findings {
-            fbf.entry(f.flow_id.clone()).or_default().push(f.clone());
+        // Only analyze flows that were not already scanned live (avoids redundant double scanning)
+        let mut fbf = std::mem::take(&mut act.findings_by_flow);
+        let opts = AnalysisOptions::default();
+        for flow in &flows {
+            if !fbf.contains_key(&flow.flow_id) {
+                let fnd = analyze_flow(flow, &opts);
+                if !fnd.is_empty() {
+                    fbf.insert(flow.flow_id.clone(), fnd);
+                }
+            }
         }
+        let mut all_findings: Vec<Finding> = fbf.values().flatten().cloned().collect();
+        all_findings.sort_by_key(|f| f.severity.rank());
         for flow in &mut flows {
             if let Some(list) = fbf.get(&flow.flow_id) {
                 flow.finding_count = list.len();
@@ -832,7 +969,7 @@ impl AppState {
         );
 
         let final_meta = act.meta.clone();
-        self.cached_sessions.write().insert(
+        self.cache_session_lru(
             final_meta.id.clone(),
             LoadedSession {
                 meta: final_meta.clone(),
@@ -842,6 +979,7 @@ impl AppState {
                 keylogs: act.keylogs,
             },
         );
+        self.enforce_max_saved_sessions();
         let _ = self.events_tx.send(StreamEvent::Stopped {
             session_id: final_meta.id.clone(),
             reason: reason.to_string(),
@@ -879,6 +1017,64 @@ impl AppState {
             });
         let _ = self.events_tx.send(StreamEvent::Phase(marker.clone()));
         Ok(marker)
+    }
+
+    /// Prepares an artifact for HTTP streaming download without duplicating files into
+    /// shared `/sdcard/Download/friCap/` storage.
+    pub fn prepare_download_artifact(&self, session_id: &str, format: &str) -> Result<DownloadArtifact> {
+        let sdir = self.session_dir_safe(session_id)?;
+        match format {
+            "tap" => {
+                let src = sdir.join("capture.tap");
+                if !src.exists() {
+                    return Err(anyhow!("capture.tap not found"));
+                }
+                Ok(DownloadArtifact::File {
+                    filename: format!("{session_id}.tap"),
+                    path: src,
+                })
+            }
+            "pcapng" => {
+                let src = sdir.join("traffic.pcapng");
+                if !src.exists() {
+                    let loaded = self.load_session(session_id)?;
+                    let mut pw = PcapngWriter::create_synthetic(&src)?;
+                    pw.write_keylog_dsb(&loaded.keylogs)?;
+                    for flow in &loaded.flows {
+                        pw.write_flow_plaintext(flow)?;
+                    }
+                    pw.flush()?;
+                }
+                Ok(DownloadArtifact::File {
+                    filename: format!("{session_id}.pcapng"),
+                    path: src,
+                })
+            }
+            "har" => {
+                let loaded = self.load_session(session_id)?;
+                let json = export_har(&loaded.flows, true)?;
+                Ok(DownloadArtifact::Bytes {
+                    filename: format!("{session_id}.har"),
+                    bytes: json.into_bytes(),
+                })
+            }
+            "keylog" | "keys" => {
+                let loaded = self.load_session(session_id)?;
+                Ok(DownloadArtifact::Bytes {
+                    filename: format!("{session_id}-keys.log"),
+                    bytes: loaded.keylogs.join("\n").into_bytes(),
+                })
+            }
+            "md" | "markdown" => {
+                let loaded = self.load_session(session_id)?;
+                let md = export_markdown(&loaded.meta.package, &loaded.flows, &loaded.findings);
+                Ok(DownloadArtifact::Bytes {
+                    filename: format!("{session_id}-report.md"),
+                    bytes: md.into_bytes(),
+                })
+            }
+            other => Err(anyhow!("不支持的下载格式: {other}")),
+        }
     }
 
     pub fn export_session(&self, session_id: &str, format: &str, include_bodies: bool) -> Result<PathBuf> {
@@ -1056,28 +1252,97 @@ impl AppState {
             "{} | {} Flows · {} Keys · {} 高危",
             meta.package, meta.flow_count, meta.key_count, meta.high_or_crit_count
         );
-        let _ = std::process::Command::new("cmd")
-            .args([
-                "notification",
-                "post",
-                "-S",
-                "bigtext",
-                "-t",
-                "friCap 正在抓包",
-                "fricap_live",
-                &body,
-            ])
-            .spawn();
+        // Spawn on a short-lived thread and call `.status()` so the child is always reaped (no zombies).
+        std::thread::spawn(move || {
+            let _ = std::process::Command::new("cmd")
+                .args([
+                    "notification",
+                    "post",
+                    "-S",
+                    "bigtext",
+                    "-t",
+                    "friCap 正在抓包",
+                    "fricap_live",
+                    &body,
+                ])
+                .status();
+        });
     }
 
     fn clear_android_notification(&self) {
         if !cfg!(target_os = "android") {
             return;
         }
-        let _ = std::process::Command::new("cmd")
-            .args(["notification", "cancel", "fricap_live"])
-            .spawn();
+        std::thread::spawn(|| {
+            let _ = std::process::Command::new("cmd")
+                .args(["notification", "cancel", "fricap_live"])
+                .status();
+        });
     }
+}
+
+pub fn is_protected_system_target(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    PROTECTED_SYSTEM_PROCESSES.contains(&lower.as_str())
+}
+
+pub fn validate_tcpdump_interface(iface: &str) -> Result<()> {
+    let s = iface.trim();
+    if s.is_empty()
+        || s.len() > 32
+        || s.starts_with('-')
+        || !s
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
+    {
+        return Err(anyhow!("无效的网络接口名（仅允许字母/数字/_.:- 且不可由 - 开头）"));
+    }
+    Ok(())
+}
+
+pub fn validate_tcpdump_bpf(bpf: &str) -> Result<()> {
+    let s = bpf.trim();
+    if s.len() > 512
+        || s.starts_with('-')
+        || s.bytes().any(|b| b < 0x20 || b == 0x7f)
+        || s.split_whitespace().any(|tok| tok.starts_with('-'))
+    {
+        return Err(anyhow!("无效的 BPF 过滤表达式（禁止包含以 - 开头的参数或控制字符）"));
+    }
+    Ok(())
+}
+
+fn write_private_file(path: &Path, bytes: &[u8]) -> Result<()> {
+    fs::write(path, bytes)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+fn create_private_append_file(path: &Path) -> Result<File> {
+    let file = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
+fn set_private_dir_perms(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+    }
+    #[cfg(not(unix))]
+    let _ = path;
 }
 
 fn dir_size(path: &Path) -> u64 {

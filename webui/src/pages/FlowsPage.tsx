@@ -36,6 +36,7 @@ export const FlowsPage: React.FC<Props> = ({ sessionId, sessionLabel, flows, onJ
   const [detail, setDetail] = useState<FlowDetail | null>(null);
   const [tab, setTab] = useState<'overview' | 'request' | 'response' | 'hex' | 'findings'>('overview');
   const [loadingDetail, setLoadingDetail] = useState(false);
+  const [visibleLimit, setVisibleLimit] = useState(60);
 
   const filtered = useMemo(() => {
     const q = search.trim().toLowerCase();
@@ -53,6 +54,18 @@ export const FlowsPage: React.FC<Props> = ({ sessionId, sessionLabel, flows, onJ
       return true;
     });
   }, [flows, chip, search]);
+
+  const visibleFlows = useMemo(() => filtered.slice(0, visibleLimit), [filtered, visibleLimit]);
+
+  const handleSearchChange = (val: string) => {
+    setSearch(val);
+    setVisibleLimit(60);
+  };
+
+  const handleChipChange = (id: string) => {
+    setChip(id);
+    setVisibleLimit(60);
+  };
 
   const openDetail = async (summary: FlowSummary) => {
     if (!sessionId) return;
@@ -93,12 +106,12 @@ export const FlowsPage: React.FC<Props> = ({ sessionId, sessionLabel, flows, onJ
           <Search className="w-4 h-4 text-slate-500 absolute left-3 top-2.5" />
           <input
             value={search}
-            onChange={(e) => setSearch(e.target.value)}
+            onChange={(e) => handleSearchChange(e.target.value)}
             placeholder="过滤域名、路径、方法、SDK 或状态码..."
             className="w-full bg-surface border border-border rounded-xl pl-9 pr-8 py-2 text-xs focus:outline-none focus:border-sky-500"
           />
           {search && (
-            <button onClick={() => setSearch('')} className="absolute right-2.5 top-2.5 text-slate-500">
+            <button onClick={() => handleSearchChange('')} className="absolute right-2.5 top-2.5 text-slate-500">
               <X className="w-4 h-4" />
             </button>
           )}
@@ -107,7 +120,7 @@ export const FlowsPage: React.FC<Props> = ({ sessionId, sessionLabel, flows, onJ
           {FILTER_CHIPS.map((c) => (
             <button
               key={c.id}
-              onClick={() => setChip(c.id)}
+              onClick={() => handleChipChange(c.id)}
               className={`px-3 py-1.5 rounded-full text-[11px] font-medium shrink-0 border transition ${
                 chip === c.id
                   ? 'bg-sky-500 text-slate-950 border-sky-400'
@@ -120,9 +133,9 @@ export const FlowsPage: React.FC<Props> = ({ sessionId, sessionLabel, flows, onJ
         </div>
       </div>
 
-      {/* Flow List */}
+      {/* Flow List (windowed pagination to keep Android WebView at 60fps) */}
       <div className="space-y-2">
-        {filtered.map((f) => {
+        {visibleFlows.map((f) => {
           let pathDisplay = f.url;
           try {
             const u = new URL(f.url);
@@ -179,6 +192,15 @@ export const FlowsPage: React.FC<Props> = ({ sessionId, sessionLabel, flows, onJ
             </button>
           );
         })}
+
+        {filtered.length > visibleLimit && (
+          <button
+            onClick={() => setVisibleLimit((n) => n + 80)}
+            className="btn-ghost w-full py-2.5 text-xs text-sky-300"
+          >
+            加载更多（已显示 {visibleLimit} / {filtered.length} 条）
+          </button>
+        )}
 
         {filtered.length === 0 && (
           <div className="card p-8 text-center text-xs text-slate-400">

@@ -10,7 +10,9 @@ use clap::{Parser, Subcommand};
 use tower_http::services::{ServeDir, ServeFile};
 use tracing::{info, warn};
 
-use crate::api::build_router;
+#[cfg(unix)]
+use crate::api::build_pc_collab_router;
+use crate::api::{build_dev_router, build_router};
 use crate::state::AppState;
 
 const DEFAULT_DATA_DIR: &str = "/data/adb/fricap";
@@ -185,20 +187,23 @@ async fn run_daemon(
 
         info!(socket = %sock_path, "fricapd listening on root-only UDS (zero TCP ports)");
 
-        // Optional PC collaboration TCP listener (only when explicitly enabled in settings)
+        // Optional PC collaboration TCP listener (only when explicitly enabled in settings).
+        // Always enforces Bearer token auth via `build_pc_collab_router` — never shares unauthenticated UDS router.
         let settings = state.settings.read().clone();
-        if settings.pc_collab_enabled && !settings.pc_collab_token.is_empty() {
+        if settings.pc_collab_enabled && settings.pc_collab_token.len() >= 16 {
             let addr = format!("127.0.0.1:{}", settings.pc_collab_port);
-            let r_clone = router.clone();
+            let auth_router = build_pc_collab_router(state.clone(), settings.pc_collab_token.clone());
             tokio::spawn(async move {
                 match tokio::net::TcpListener::bind(&addr).await {
                     Ok(tcp) => {
-                        info!(addr = %addr, "fricapd PC collab loopback listener active");
-                        let _ = axum::serve(tcp, r_clone).await;
+                        info!(addr = %addr, "fricapd PC collab loopback listener active (Bearer token required)");
+                        let _ = axum::serve(tcp, auth_router).await;
                     }
                     Err(e) => warn!(error = %e, "failed to bind PC collab loopback"),
                 }
             });
+        } else if settings.pc_collab_enabled {
+            warn!("PC collab enabled but token is shorter than 16 chars; refusing to open loopback TCP port");
         }
 
         axum::serve(listener, router).await?;
@@ -222,9 +227,22 @@ async fn run_daemon(
 async fn run_ctl(sock: String, action: CtlAction) -> Result<()> {
     match action {
         CtlAction::Call { method, path, body } => {
-            let (_status, text) =
-                uds_client::uds_request(&sock, &method.to_ascii_uppercase(), &path, body.as_deref())
-                    .await?;
+            let resolved_body = match body.as_deref() {
+                Some("-") => {
+                    use std::io::Read;
+                    let mut buf = String::new();
+                    std::io::stdin().read_to_string(&mut buf)?;
+                    Some(buf)
+                }
+                _ => body,
+            };
+            let (_status, text) = uds_client::uds_request(
+                &sock,
+                &method.to_ascii_uppercase(),
+                &path,
+                resolved_body.as_deref(),
+            )
+            .await?;
             println!("{text}");
         }
         CtlAction::Stream => {
@@ -259,7 +277,7 @@ async fn run_dev_server(
     let state = AppState::new(data_dir, assets_dir, export_dir, true, None)?;
     state.seed_demo_session_if_empty();
 
-    let mut router = build_router(state);
+    let mut router = build_dev_router(state);
     if webroot.join("index.html").exists() {
         let index = webroot.join("index.html");
         router = router.fallback_service(ServeDir::new(&webroot).not_found_service(ServeFile::new(index)));

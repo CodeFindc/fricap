@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::Write;
+use std::io::{BufReader, BufWriter, Read, Write};
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::path::Path;
 
@@ -90,7 +90,7 @@ pub fn build_epb(interface_id: u32, timestamp_us: u64, packet_data: &[u8]) -> Ve
 }
 
 pub struct PcapngWriter {
-    file: File,
+    file: BufWriter<File>,
     seq_state: HashMap<String, (u32, u32)>,
 }
 
@@ -100,7 +100,7 @@ impl PcapngWriter {
         if let Some(parent) = p.parent() {
             fs::create_dir_all(parent)?;
         }
-        let mut file = File::create(p)?;
+        let mut file = BufWriter::with_capacity(64 * 1024, File::create(p)?);
         file.write_all(&build_shb("friCap (friTap Rust/KernelSU)"))?;
         file.write_all(&build_idb(LINKTYPE_RAW, 262_144))?;
         Ok(Self {
@@ -222,17 +222,19 @@ fn build_raw_tcp_packet(
 }
 
 /// Converts a classic `.pcap` (produced by `tcpdump`) into a self-decrypting `.pcapng`
-/// by embedding a standard `DSB` block containing NSS `SSLKEYLOGFILE` secrets.
+/// by streaming packet-by-packet (O(1) RAM) and embedding a standard `DSB` block
+/// containing NSS `SSLKEYLOGFILE` secrets.
 pub fn wrap_pcap_with_keylog_to_pcapng(
     pcap_path: impl AsRef<Path>,
     keylog_bytes: &[u8],
     out_path: impl AsRef<Path>,
 ) -> Result<usize> {
-    let raw = fs::read(pcap_path.as_ref())?;
-    if raw.len() < 24 {
-        return Err(anyhow!("pcap file too short (< 24 bytes)"));
-    }
-    let magic = &raw[0..4];
+    let mut reader = BufReader::with_capacity(64 * 1024, File::open(pcap_path.as_ref())?);
+    let mut global_hdr = [0u8; 24];
+    reader
+        .read_exact(&mut global_hdr)
+        .map_err(|_| anyhow!("pcap file too short (< 24 bytes)"))?;
+    let magic = &global_hdr[0..4];
     let (little, nanos) = match magic {
         [0xD4, 0xC3, 0xB2, 0xA1] => (true, false),
         [0xA1, 0xB2, 0xC3, 0xD4] => (false, false),
@@ -248,34 +250,40 @@ pub fn wrap_pcap_with_keylog_to_pcapng(
             u32::from_be_bytes(a)
         }
     };
-    let snaplen = read_u32(&raw[16..20]);
-    let network = read_u32(&raw[20..24]) as u16;
+    let snaplen = read_u32(&global_hdr[16..20]);
+    let network = read_u32(&global_hdr[20..24]) as u16;
 
-    let mut out = File::create(out_path.as_ref())?;
+    let mut out = BufWriter::with_capacity(64 * 1024, File::create(out_path.as_ref())?);
     out.write_all(&build_shb("friCap self-decrypting capture"))?;
     out.write_all(&build_idb(network, snaplen))?;
     if !keylog_bytes.is_empty() {
         out.write_all(&build_dsb_block(SECRETS_TYPE_TLS_KEY_LOG, keylog_bytes))?;
     }
 
-    let mut pos = 24usize;
+    let mut rec_hdr = [0u8; 16];
+    let mut pkt_buf = Vec::with_capacity(4096);
     let mut count = 0usize;
-    while pos + 16 <= raw.len() {
-        let ts_sec = read_u32(&raw[pos..pos + 4]) as u64;
-        let ts_sub = read_u32(&raw[pos + 4..pos + 8]) as u64;
-        let incl_len = read_u32(&raw[pos + 8..pos + 12]) as usize;
-        pos += 16;
-        if pos + incl_len > raw.len() {
+    loop {
+        if reader.read_exact(&mut rec_hdr).is_err() {
             break;
         }
-        let pkt = &raw[pos..pos + incl_len];
-        pos += incl_len;
+        let ts_sec = read_u32(&rec_hdr[0..4]) as u64;
+        let ts_sub = read_u32(&rec_hdr[4..8]) as u64;
+        let incl_len = read_u32(&rec_hdr[8..12]) as usize;
+        // Guard against corrupt packet header (> 16 MiB single packet)
+        if incl_len > 16 * 1024 * 1024 {
+            break;
+        }
+        pkt_buf.resize(incl_len, 0);
+        if reader.read_exact(&mut pkt_buf).is_err() {
+            break;
+        }
         let ts_us = if nanos {
             ts_sec * 1_000_000 + ts_sub / 1_000
         } else {
             ts_sec * 1_000_000 + ts_sub
         };
-        out.write_all(&build_epb(0, ts_us, pkt))?;
+        out.write_all(&build_epb(0, ts_us, &pkt_buf))?;
         count += 1;
     }
     out.flush()?;

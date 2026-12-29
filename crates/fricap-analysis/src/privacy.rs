@@ -95,13 +95,13 @@ pub fn scan_flow(flow: &Flow, show_values: bool) -> Vec<Finding> {
         if !req.url.is_empty() {
             surfaces.push(("request.url", req.url.clone()));
         }
-        if !req.body.is_empty() {
-            surfaces.push(("request.body", String::from_utf8_lossy(&req.body).into_owned()));
+        if let Some(txt) = crate::extract_scannable_body(&req.body, &req.content_type) {
+            surfaces.push(("request.body", txt));
         }
     }
     if let Some(ref resp) = flow.response {
-        if !resp.body.is_empty() {
-            surfaces.push(("response.body", String::from_utf8_lossy(&resp.body).into_owned()));
+        if let Some(txt) = crate::extract_scannable_body(&resp.body, &resp.content_type) {
+            surfaces.push(("response.body", txt));
         }
     }
 

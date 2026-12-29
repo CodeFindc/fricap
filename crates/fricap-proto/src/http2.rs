@@ -39,10 +39,11 @@ pub fn looks_like_http2(raw: &[u8]) -> bool {
     ftype <= 0x09 && len <= 16 * 1024 * 1024 && (ftype == 0x04 && raw[4] & 0xFE == 0 || ftype == 0x01 || ftype == 0x00)
 }
 
-/// Parses sequential HTTP/2 frames from a direction stream buffer.
-pub fn parse_h2_frames(raw: &[u8]) -> Vec<H2Frame> {
+/// Parses sequential complete HTTP/2 frames from a direction stream buffer,
+/// returning `(frames, bytes_consumed)`.
+pub fn parse_h2_frames_consumed(raw: &[u8], skip_preface: bool) -> (Vec<H2Frame>, usize) {
     let mut pos = 0;
-    if raw.starts_with(H2_PREFACE) {
+    if skip_preface && raw.starts_with(H2_PREFACE) {
         pos = H2_PREFACE.len();
     }
     let mut frames = Vec::new();
@@ -71,13 +72,22 @@ pub fn parse_h2_frames(raw: &[u8]) -> Vec<H2Frame> {
         });
         pos = end;
     }
-    frames
+    (frames, pos)
+}
+
+/// Parses sequential HTTP/2 frames from a direction stream buffer.
+pub fn parse_h2_frames(raw: &[u8]) -> Vec<H2Frame> {
+    parse_h2_frames_consumed(raw, true).0
 }
 
 /// Stateful per-connection HTTP/2 decoder using HPACK dynamic tables per direction.
 pub struct H2Decoder {
     req_hpack: hpack::Decoder<'static>,
     resp_hpack: hpack::Decoder<'static>,
+    write_preface_checked: bool,
+    read_preface_checked: bool,
+    pending_headers_req: BTreeMap<u32, Vec<u8>>,
+    pending_headers_resp: BTreeMap<u32, Vec<u8>>,
     pub streams: BTreeMap<u32, H2StreamState>,
 }
 
@@ -92,15 +102,55 @@ impl H2Decoder {
         Self {
             req_hpack: hpack::Decoder::new(),
             resp_hpack: hpack::Decoder::new(),
+            write_preface_checked: false,
+            read_preface_checked: false,
+            pending_headers_req: BTreeMap::new(),
+            pending_headers_resp: BTreeMap::new(),
             streams: BTreeMap::new(),
         }
     }
 
-    /// Feeds HTTP/2 frames for a given direction (`is_write == true` for client->server).
+    /// Incrementally consumes complete HTTP/2 frames from `buf` (draining parsed bytes)
+    /// so each frame is decoded exactly once without corrupting HPACK tables or
+    /// duplicating DATA payloads.
+    pub fn feed_incremental(&mut self, buf: &mut Vec<u8>, is_write: bool) -> Vec<u32> {
+        let skip_preface = if is_write {
+            if !self.write_preface_checked {
+                if buf.len() >= H2_PREFACE.len() {
+                    self.write_preface_checked = true;
+                    true
+                } else if H2_PREFACE.starts_with(buf) {
+                    // Partial client preface; wait for remaining bytes.
+                    return Vec::new();
+                } else {
+                    self.write_preface_checked = true;
+                    false
+                }
+            } else {
+                false
+            }
+        } else if !self.read_preface_checked {
+            self.read_preface_checked = true;
+            true
+        } else {
+            false
+        };
+
+        let (frames, consumed) = parse_h2_frames_consumed(buf, skip_preface);
+        if consumed > 0 {
+            buf.drain(..consumed);
+        }
+        self.process_frames(frames, is_write)
+    }
+
+    /// Feeds a complete slice of HTTP/2 frames for a given direction (`is_write == true` for client->server).
     pub fn feed(&mut self, raw: &[u8], is_write: bool) -> Vec<u32> {
-        let frames = parse_h2_frames(raw);
+        let (frames, _) = parse_h2_frames_consumed(raw, true);
+        self.process_frames(frames, is_write)
+    }
+
+    fn process_frames(&mut self, frames: Vec<H2Frame>, is_write: bool) -> Vec<u32> {
         let mut touched = Vec::new();
-        let mut pending_headers: BTreeMap<u32, Vec<u8>> = BTreeMap::new();
 
         for f in frames {
             if f.stream_id == 0 {
@@ -146,21 +196,31 @@ impl H2Decoder {
                             st.resp_end = true;
                         }
                     }
-                    let buf = pending_headers.entry(f.stream_id).or_default();
+                    let pending = if is_write {
+                        &mut self.pending_headers_req
+                    } else {
+                        &mut self.pending_headers_resp
+                    };
+                    let buf = pending.entry(f.stream_id).or_default();
                     buf.extend_from_slice(slice);
                     if f.flags & 0x04 != 0 {
                         // END_HEADERS
-                        let block = pending_headers.remove(&f.stream_id).unwrap_or_default();
+                        let block = pending.remove(&f.stream_id).unwrap_or_default();
                         self.decode_header_block(f.stream_id, &block, is_write);
                     }
                     touched.push(f.stream_id);
                 }
                 // CONTINUATION
                 0x09 => {
-                    let buf = pending_headers.entry(f.stream_id).or_default();
+                    let pending = if is_write {
+                        &mut self.pending_headers_req
+                    } else {
+                        &mut self.pending_headers_resp
+                    };
+                    let buf = pending.entry(f.stream_id).or_default();
                     buf.extend_from_slice(&f.payload);
                     if f.flags & 0x04 != 0 {
-                        let block = pending_headers.remove(&f.stream_id).unwrap_or_default();
+                        let block = pending.remove(&f.stream_id).unwrap_or_default();
                         self.decode_header_block(f.stream_id, &block, is_write);
                     }
                     touched.push(f.stream_id);
@@ -361,5 +421,41 @@ mod tests {
         assert_eq!(req.url, "https://grpc.example.com/pkg.Svc/Call");
         assert!(req.is_complete);
         assert_eq!(req.body_size, 7);
+    }
+
+    #[test]
+    fn incremental_h2_feed_does_not_duplicate_data() {
+        let mut enc = hpack::Encoder::new();
+        let encoded = enc.encode(vec![
+            (&b":method"[..], &b"POST"[..]),
+            (b":scheme", b"https"),
+            (b":authority", b"api.example.com"),
+            (b":path", b"/upload"),
+        ]);
+
+        let mut wire = Vec::from(H2_PREFACE);
+        let len = encoded.len();
+        wire.extend_from_slice(&[(len >> 16) as u8, (len >> 8) as u8, len as u8, 0x01, 0x04]);
+        wire.extend_from_slice(&1u32.to_be_bytes());
+        wire.extend_from_slice(&encoded);
+        // Two DATA frames on stream 1
+        wire.extend_from_slice(&[0, 0, 5, 0x00, 0x00]);
+        wire.extend_from_slice(&1u32.to_be_bytes());
+        wire.extend_from_slice(b"hello");
+        wire.extend_from_slice(&[0, 0, 6, 0x00, 0x01]);
+        wire.extend_from_slice(&1u32.to_be_bytes());
+        wire.extend_from_slice(b" world");
+
+        let mut dec = H2Decoder::new();
+        let mut buf = Vec::new();
+        // Feed 7 bytes at a time across frame boundaries
+        for chunk in wire.chunks(7) {
+            buf.extend_from_slice(chunk);
+            dec.feed_incremental(&mut buf, true);
+        }
+        assert!(buf.is_empty());
+        let st = dec.streams.get(&1).unwrap();
+        assert_eq!(st.req_body, b"hello world");
+        assert!(st.req_end);
     }
 }

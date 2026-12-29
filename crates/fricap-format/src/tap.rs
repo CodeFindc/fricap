@@ -9,7 +9,7 @@
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, Read, Seek, SeekFrom, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 
 use anyhow::{anyhow, Context, Result};
@@ -106,7 +106,7 @@ impl BlobTable {
 }
 
 pub struct TapWriter {
-    file: File,
+    file: BufWriter<File>,
     capture_start: f64,
     capture_target: String,
     index: Vec<(String, u64)>,
@@ -122,13 +122,14 @@ impl TapWriter {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let mut file = OpenOptions::new()
+        let raw_file = OpenOptions::new()
             .create(true)
             .truncate(true)
             .read(true)
             .write(true)
             .open(path)
             .with_context(|| format!("failed to create tap file {}", path.display()))?;
+        let mut file = BufWriter::with_capacity(64 * 1024, raw_file);
 
         let header = encode_header(capture_start, 0, 0, capture_target, None);
         file.write_all(&header)?;
@@ -469,7 +470,7 @@ pub fn encode_flow(flow: &Flow) -> Result<Vec<u8>> {
 }
 
 pub struct TapReader {
-    data: Vec<u8>,
+    raw_byte_len: usize,
     pub header: TapHeader,
     pub meta: TapMeta,
     pub flows: Vec<Flow>,
@@ -617,7 +618,7 @@ impl TapReader {
         }
 
         Ok(Self {
-            data,
+            raw_byte_len: data.len(),
             header,
             meta,
             flows,
@@ -628,7 +629,7 @@ impl TapReader {
     }
 
     pub fn raw_len(&self) -> usize {
-        self.data.len()
+        self.raw_byte_len
     }
 }
 

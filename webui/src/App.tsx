@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { Radio, Activity, ScanSearch, FolderArchive, Settings } from 'lucide-react';
 import {
   apiRequest,
@@ -38,6 +38,12 @@ export default function App() {
   const [scripts, setScripts] = useState<CustomScript[]>([]);
   const [canarySeed, setCanarySeed] = useState('');
   const [connError, setConnError] = useState<string | null>(null);
+  const selectedSessionRef = useRef<string | null>(null);
+  selectedSessionRef.current = selectedSessionId;
+
+  // Throttle high-frequency live flow updates into 120 ms batches to keep WebView smooth
+  const pendingFlowsRef = useRef<Map<string, FlowSummary>>(new Map());
+  const flushTimerRef = useRef<number | null>(null);
 
   const loadFlows = useCallback(async (sid: string) => {
     try {
@@ -68,7 +74,7 @@ export default function App() {
       setActiveSession(cs.running ? cs.session : null);
       if (cs.logs?.length) setLogs(cs.logs);
 
-      if (!selectedSessionId) {
+      if (!selectedSessionRef.current) {
         const defaultId = cs.session?.id || ss.sessions?.[0]?.id || null;
         if (defaultId) {
           setSelectedSessionId(defaultId);
@@ -78,7 +84,7 @@ export default function App() {
     } catch (e) {
       setConnError(String(e));
     }
-  }, [selectedSessionId, loadFlows]);
+  }, [loadFlows]);
 
   const refreshPackages = useCallback(async () => {
     try {
@@ -94,6 +100,22 @@ export default function App() {
     refreshAll();
     refreshPackages();
 
+    const flushPendingFlows = () => {
+      flushTimerRef.current = null;
+      const batch = pendingFlowsRef.current;
+      if (batch.size === 0) return;
+      const items = Array.from(batch.values());
+      batch.clear();
+      setFlows((prev) => {
+        const map = new Map<string, FlowSummary>();
+        for (const f of prev) map.set(f.flow_id, f);
+        for (const f of items) map.set(f.flow_id, f);
+        const merged = Array.from(map.values());
+        merged.sort((a, b) => b.started - a.started);
+        return merged.slice(0, 800);
+      });
+    };
+
     const unsub = subscribeEvents((ev) => {
       if (ev.event === 'status') {
         const meta = ev.data as SessionMeta;
@@ -101,15 +123,10 @@ export default function App() {
         setSelectedSessionId(meta.id);
       } else if (ev.event === 'flow') {
         const summary = ev.data as FlowSummary;
-        setFlows((prev) => {
-          const idx = prev.findIndex((f) => f.flow_id === summary.flow_id);
-          if (idx >= 0) {
-            const next = [...prev];
-            next[idx] = summary;
-            return next;
-          }
-          return [summary, ...prev].slice(0, 800);
-        });
+        pendingFlowsRef.current.set(summary.flow_id, summary);
+        if (flushTimerRef.current === null) {
+          flushTimerRef.current = window.setTimeout(flushPendingFlows, 120);
+        }
       } else if (ev.event === 'console') {
         const log = ev.data as { level: string; text: string };
         setLogs((prev) => [...prev.slice(-80), log]);
@@ -119,7 +136,13 @@ export default function App() {
       }
     });
 
-    return () => unsub();
+    return () => {
+      if (flushTimerRef.current !== null) {
+        window.clearTimeout(flushTimerRef.current);
+        flushTimerRef.current = null;
+      }
+      unsub();
+    };
   }, [refreshAll, refreshPackages]);
 
   const handleStartCapture = async (opts: CaptureSessionOptions) => {

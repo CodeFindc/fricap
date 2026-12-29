@@ -1,13 +1,14 @@
 use std::fs;
-use std::path::PathBuf;
+use std::sync::Arc;
 
 use axum::{
     body::Body,
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        Path, Query, State,
+        DefaultBodyLimit, Path, Query, Request, State,
     },
-    http::{header, StatusCode},
+    http::{header, HeaderValue, StatusCode},
+    middleware::{self, Next},
     response::{IntoResponse, Response},
     routing::{delete, get, post},
     Json, Router,
@@ -16,6 +17,7 @@ use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use tokio::io::AsyncReadExt;
 use tokio_stream::wrappers::BroadcastStream;
 use tower_http::cors::CorsLayer;
 
@@ -30,7 +32,10 @@ use fricap_proto::{
 
 use crate::state::{AppSettings, AppState, StreamEvent};
 
-pub fn build_router(state: AppState) -> Router {
+const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_SCRIPT_BYTES: usize = 256 * 1024;
+
+fn base_routes(state: AppState) -> Router {
     Router::new()
         .route("/api/health", get(health))
         .route("/api/settings", get(get_settings).put(put_settings))
@@ -57,8 +62,93 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/sessions/{id}/export", post(export_session))
         .route("/api/sessions/{id}/download/{kind}", get(download_artifact))
         .route("/api/diff", post(run_diff))
-        .layer(CorsLayer::permissive())
+        .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .with_state(state)
+}
+
+/// Root-only Unix Domain Socket router (no permissive CORS).
+pub fn build_router(state: AppState) -> Router {
+    base_routes(state)
+}
+
+/// Local PC dev-server router allowing only explicit loopback origins.
+pub fn build_dev_router(state: AppState) -> Router {
+    let cors = CorsLayer::new()
+        .allow_origin([
+            HeaderValue::from_static("http://127.0.0.1:8899"),
+            HeaderValue::from_static("http://localhost:8899"),
+            HeaderValue::from_static("http://127.0.0.1:5173"),
+            HeaderValue::from_static("http://localhost:5173"),
+        ])
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any);
+    base_routes(state).layer(cors)
+}
+
+/// Authenticated PC collaboration TCP loopback router requiring `Authorization: Bearer <token>`
+/// (or `?token=<token>` for WebSocket / file downloads). Disallows cross-origin browser requests.
+#[allow(dead_code)]
+pub fn build_pc_collab_router(state: AppState, token: String) -> Router {
+    let expected = Arc::new(token);
+    base_routes(state).layer(middleware::from_fn(move |req: Request, next: Next| {
+        let expected = Arc::clone(&expected);
+        async move {
+            let bearer = req
+                .headers()
+                .get(header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "));
+            let query_tok = req.uri().query().and_then(|q| {
+                q.split('&')
+                    .find_map(|pair| pair.strip_prefix("token="))
+            });
+            let supplied = bearer.or(query_tok).unwrap_or("");
+            if !constant_time_eq(supplied.as_bytes(), expected.as_bytes()) {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({"ok": false, "error": "unauthorized: valid Bearer token required"})),
+                )
+                    .into_response();
+            }
+            next.run(req).await
+        }
+    }))
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.is_empty() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_valid_package_name(pkg: &str) -> bool {
+    if pkg.is_empty() || pkg.len() > 200 || pkg.starts_with('-') || !pkg.contains('.') {
+        return false;
+    }
+    pkg.split('.').all(|seg| {
+        !seg.is_empty()
+            && seg
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
+}
+
+fn is_valid_script_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || !name.ends_with(".js")
+        || name.contains("..")
+    {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
 }
 
 async fn health(State(st): State<AppState>) -> Json<Value> {
@@ -67,7 +157,7 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
         .map(|s| if s.trim() == "1" { "Enforcing" } else { "Permissive" })
         .unwrap_or("Unknown");
     let active = st.active.read().as_ref().map(|a| a.meta.clone());
-    let has_tcpdump = st.assets_dir.join("tcpdump_arm64_android").exists();
+    let has_tcpdump = st.resolve_tcpdump_binary().is_some();
     let has_agent = st.assets_dir.join("fritap_agent.js").exists();
     Json(json!({
         "ok": true,
@@ -115,34 +205,42 @@ async fn list_packages(State(st): State<AppState>) -> Json<Value> {
         }));
     }
 
-    let running = scan_running_android_pids();
-    let out = std::process::Command::new("pm")
-        .args(["list", "packages", "-U"])
-        .output();
-    let mut pkgs = Vec::new();
-    if let Ok(output) = out {
-        let text = String::from_utf8_lossy(&output.stdout);
-        for line in text.lines() {
-            let Some(rest) = line.strip_prefix("package:") else {
-                continue;
-            };
-            let mut parts = rest.split(" uid:");
-            let pkg = parts.next().unwrap_or("").trim().to_string();
-            let uid = parts.next().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(0);
-            if pkg.is_empty() {
-                continue;
+    let pkgs = tokio::task::spawn_blocking(|| {
+        let running = scan_running_android_pids();
+        let out = std::process::Command::new("pm")
+            .args(["list", "packages", "-U"])
+            .output();
+        let mut pkgs = Vec::new();
+        if let Ok(output) = out {
+            let text = String::from_utf8_lossy(&output.stdout);
+            for line in text.lines() {
+                let Some(rest) = line.strip_prefix("package:") else {
+                    continue;
+                };
+                let mut parts = rest.split(" uid:");
+                let pkg = parts.next().unwrap_or("").trim().to_string();
+                let uid = parts
+                    .next()
+                    .and_then(|s| s.trim().parse::<u32>().ok())
+                    .unwrap_or(0);
+                if pkg.is_empty() {
+                    continue;
+                }
+                let pids = running.get(&pkg).cloned().unwrap_or_default();
+                pkgs.push(json!({
+                    "packageName": pkg,
+                    "appLabel": pkg.rsplit('.').next().unwrap_or(&pkg),
+                    "isSystem": false,
+                    "running": !pids.is_empty(),
+                    "pids": pids,
+                    "uid": uid,
+                }));
             }
-            let pids = running.get(&pkg).cloned().unwrap_or_default();
-            pkgs.push(json!({
-                "packageName": pkg,
-                "appLabel": pkg.rsplit('.').next().unwrap_or(&pkg),
-                "isSystem": false,
-                "running": !pids.is_empty(),
-                "pids": pids,
-                "uid": uid,
-            }));
         }
-    }
+        pkgs
+    })
+    .await
+    .unwrap_or_default();
     Json(json!({ "packages": pkgs }))
 }
 
@@ -171,32 +269,50 @@ struct ProbeReq {
     package: String,
 }
 
-async fn probe_app(State(st): State<AppState>, Json(req): Json<ProbeReq>) -> Json<Value> {
+async fn probe_app(State(st): State<AppState>, Json(req): Json<ProbeReq>) -> impl IntoResponse {
+    let pkg = req.package.trim().to_string();
+    if !is_valid_package_name(&pkg) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "无效的 Android 包名格式"})),
+        );
+    }
+
     if st.is_mock_mode {
-        let libs = if req.package.contains("flutter") {
+        let libs = if pkg.contains("flutter") {
             vec!["libflutter.so".into(), "libapp.so".into()]
         } else {
             vec!["libcronet.128.so".into(), "libconscrypt_jni.so".into()]
         };
-        let report = fricap_frida::probe::classify_libraries(&req.package, vec![18432], &libs);
-        return Json(json!({"ok": true, "report": report}));
+        let report = fricap_frida::probe::classify_libraries(&pkg, vec![18432], &libs);
+        return (StatusCode::OK, Json(json!({"ok": true, "report": report})));
     }
 
-    let running = scan_running_android_pids();
-    let pids = running.get(&req.package).cloned().unwrap_or_default();
-    let mut apk_paths = Vec::new();
-    if let Ok(out) = std::process::Command::new("pm")
-        .args(["path", &req.package])
-        .output()
-    {
-        for line in String::from_utf8_lossy(&out.stdout).lines() {
-            if let Some(p) = line.strip_prefix("package:") {
-                apk_paths.push(p.trim().to_string());
+    let report = tokio::task::spawn_blocking(move || {
+        let running = scan_running_android_pids();
+        let pids = running.get(&pkg).cloned().unwrap_or_default();
+        let mut apk_paths = Vec::new();
+        if let Ok(out) = std::process::Command::new("pm")
+            .args(["path", &pkg])
+            .output()
+        {
+            for line in String::from_utf8_lossy(&out.stdout).lines() {
+                if let Some(p) = line.strip_prefix("package:") {
+                    apk_paths.push(p.trim().to_string());
+                }
             }
         }
+        probe_package_installed(&pkg, pids, &apk_paths)
+    })
+    .await;
+
+    match report {
+        Ok(r) => (StatusCode::OK, Json(json!({"ok": true, "report": r}))),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
     }
-    let report = probe_package_installed(&req.package, pids, &apk_paths);
-    Json(json!({"ok": true, "report": report}))
 }
 
 async fn list_scripts(State(st): State<AppState>) -> Json<Value> {
@@ -223,15 +339,16 @@ struct SaveScriptReq {
 
 async fn save_script(State(st): State<AppState>, Json(req): Json<SaveScriptReq>) -> impl IntoResponse {
     let safe_name = req.name.trim();
-    if safe_name.is_empty()
-        || !safe_name.ends_with(".js")
-        || safe_name.contains("..")
-        || safe_name.contains('/')
-        || safe_name.contains('\\')
-    {
+    if !is_valid_script_name(safe_name) {
         return (
             StatusCode::BAD_REQUEST,
-            Json(json!({"ok": false, "error": "脚本名必须以 .js 结尾且不含路径分隔符"})),
+            Json(json!({"ok": false, "error": "脚本名仅允许字母/数字/._-，不能以 . 开头，且必须以 .js 结尾"})),
+        );
+    }
+    if req.content.len() > MAX_SCRIPT_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(json!({"ok": false, "error": "脚本大小超过 256 KiB 上限"})),
         );
     }
     let p = st.data_dir.join("custom_scripts").join(safe_name);
@@ -245,7 +362,7 @@ async fn save_script(State(st): State<AppState>, Json(req): Json<SaveScriptReq>)
 }
 
 async fn delete_script(State(st): State<AppState>, Path(name): Path<String>) -> impl IntoResponse {
-    if name.contains("..") || name.contains('/') || name.contains('\\') {
+    if !is_valid_script_name(&name) {
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "invalid name"})));
     }
     let p = st.data_dir.join("custom_scripts").join(&name);
@@ -402,6 +519,7 @@ async fn patch_session(
     }
     let _ = fs::write(&meta_path, serde_json::to_string_pretty(&meta).unwrap_or_default());
     st.cached_sessions.write().remove(&id);
+    st.cached_session_order.write().retain(|x| x != &id);
     (StatusCode::OK, Json(json!({"ok": true, "session": meta})))
 }
 
@@ -416,6 +534,7 @@ async fn delete_session(State(st): State<AppState>, Path(id): Path<String>) -> i
         return (StatusCode::BAD_REQUEST, Json(json!({"ok": false, "error": "invalid id"})));
     };
     st.cached_sessions.write().remove(&id);
+    st.cached_session_order.write().retain(|x| x != &id);
     let _ = fs::remove_dir_all(sdir);
     (StatusCode::OK, Json(json!({"ok": true})))
 }
@@ -834,17 +953,32 @@ async fn download_artifact(
     State(st): State<AppState>,
     Path((id, kind)): Path<(String, String)>,
 ) -> Response {
-    let path: PathBuf = match st.export_session(&id, &kind, true) {
-        Ok(p) => p,
+    let artifact = match st.prepare_download_artifact(&id, &kind) {
+        Ok(a) => a,
         Err(e) => return (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     };
-    let Ok(bytes) = fs::read(&path) else {
-        return (StatusCode::NOT_FOUND, "artifact not found").into_response();
+
+    let (fname, body) = match artifact {
+        crate::state::DownloadArtifact::File { filename, path } => {
+            let Ok(file) = tokio::fs::File::open(&path).await else {
+                return (StatusCode::NOT_FOUND, "artifact not found").into_response();
+            };
+            let stream = futures_util::stream::unfold(file, |mut f| async move {
+                let mut buf = vec![0u8; 64 * 1024];
+                match f.read(&mut buf).await {
+                    Ok(0) => None,
+                    Ok(n) => {
+                        buf.truncate(n);
+                        Some((Ok::<Bytes, std::io::Error>(Bytes::from(buf)), f))
+                    }
+                    Err(e) => Some((Err(e), f)),
+                }
+            });
+            (filename, Body::from_stream(stream))
+        }
+        crate::state::DownloadArtifact::Bytes { filename, bytes } => (filename, Body::from(bytes)),
     };
-    let fname = path
-        .file_name()
-        .map(|s| s.to_string_lossy().into_owned())
-        .unwrap_or_else(|| format!("{id}.{kind}"));
+
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/octet-stream")
@@ -852,6 +986,42 @@ async fn download_artifact(
             header::CONTENT_DISPOSITION,
             format!("attachment; filename=\"{fname}\""),
         )
-        .body(Body::from(bytes))
+        .body(body)
         .unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::{is_protected_system_target, validate_tcpdump_bpf, validate_tcpdump_interface};
+
+    #[test]
+    fn validates_security_inputs() {
+        assert!(is_valid_package_name("com.example.app_1"));
+        assert!(!is_valid_package_name("-f"));
+        assert!(!is_valid_package_name("com.example;rm -rf /"));
+        assert!(!is_valid_package_name("singleword"));
+
+        assert!(is_valid_script_name("hook_v1.js"));
+        assert!(!is_valid_script_name(".hidden.js"));
+        assert!(!is_valid_script_name("../evil.js"));
+        assert!(!is_valid_script_name("evil.sh"));
+
+        assert!(constant_time_eq(b"abcdef1234567890", b"abcdef1234567890"));
+        assert!(!constant_time_eq(b"abcdef1234567890", b"abcdef1234567891"));
+        assert!(!constant_time_eq(b"", b""));
+
+        assert!(is_protected_system_target("system_server"));
+        assert!(is_protected_system_target("com.android.systemui"));
+        assert!(!is_protected_system_target("com.example.shop"));
+
+        assert!(validate_tcpdump_interface("any").is_ok());
+        assert!(validate_tcpdump_interface("wlan0").is_ok());
+        assert!(validate_tcpdump_interface("-z").is_err());
+        assert!(validate_tcpdump_interface("wlan0;id").is_err());
+
+        assert!(validate_tcpdump_bpf("not (tcp port 5037 or tcp port 5555)").is_ok());
+        assert!(validate_tcpdump_bpf("-z /data/local/tmp/pwn").is_err());
+        assert!(validate_tcpdump_bpf("tcp -w /tmp/x").is_err());
+    }
 }
