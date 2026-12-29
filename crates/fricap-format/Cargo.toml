@@ -1,0 +1,18 @@
+[package]
+name = "fricap-format"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+crc32fast.workspace = true
+chrono.workspace = true
+hex.workspace = true
+fricap-proto.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

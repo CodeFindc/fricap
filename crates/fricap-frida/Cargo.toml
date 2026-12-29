@@ -1,0 +1,20 @@
+[package]
+name = "fricap-frida"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+frida-devkit = ["frida-devkit-sys/frida-devkit"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+parking_lot.workspace = true
+frida-devkit-sys.workspace = true
+libc.workspace = true

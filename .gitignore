@@ -1,0 +1,20 @@
+# Build artifacts and toolchain caches
+/target/
+/.cache/
+/.cargo/config.toml
+/dist/
+/assets/fritap/
+/webui/node_modules/
+/webui/dist/
+/module/bin/fricap
+/module/bin/fricapd
+/module/bin/fricapctl
+/module/bin/tcpdump
+/module/share/fritap/
+/module/webroot/
+*.zip
+*.tar.xz
+*.log
+*.tap
+*.pcapng
+*.har

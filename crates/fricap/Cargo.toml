@@ -1,0 +1,36 @@
+[package]
+name = "fricap"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+frida-devkit = ["fricap-frida/frida-devkit"]
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+tokio.workspace = true
+tokio-stream.workspace = true
+futures-util.workspace = true
+axum.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+tower-http.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+chrono.workspace = true
+base64.workspace = true
+hex.workspace = true
+parking_lot.workspace = true
+libc.workspace = true
+fricap-frida.workspace = true
+fricap-proto.workspace = true
+fricap-format.workspace = true
+fricap-analysis.workspace = true

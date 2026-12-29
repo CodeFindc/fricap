@@ -1,0 +1,80 @@
+name: Build friCap KernelSU Module
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  test-host:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - run: python3 upstream/sync_fritap.py --ref main
+      - run: cargo test --workspace
+
+  build-android:
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        include:
+          - arch: arm64
+            target: aarch64-linux-android
+            devkit: android-arm64
+            clang: aarch64-linux-android24-clang
+            tcpdump: tcpdump_arm64_android
+          - arch: x86_64
+            target: x86_64-linux-android
+            devkit: android-x86_64
+            clang: x86_64-linux-android24-clang
+            tcpdump: tcpdump_x86_64_android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - uses: nttld/setup-ndk@v1
+        id: setup-ndk
+        with:
+          ndk-version: r27c
+      - name: Sync friTap assets
+        run: python3 upstream/sync_fritap.py --ref main
+      - name: Download frida-core-devkit
+        run: |
+          mkdir -p .cache/frida
+          curl -fL -o .cache/frida.tar.xz "https://github.com/frida/frida/releases/download/17.32.3/frida-core-devkit-17.32.3-${{ matrix.devkit }}.tar.xz"
+          tar -xf .cache/frida.tar.xz -C .cache/frida
+      - name: Build WebUI
+        working-directory: webui
+        run: |
+          pnpm install --no-frozen-lockfile
+          pnpm run build
+      - name: Build Rust binary (${{ matrix.arch }})
+        env:
+          FRIDA_DEVKIT_DIR: ${{ github.workspace }}/.cache/frida
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android24-clang
+          CARGO_TARGET_X86_64_LINUX_ANDROID_LINKER: ${{ steps.setup-ndk.outputs.ndk-path }}/toolchains/llvm/prebuilt/linux-x86_64/bin/x86_64-linux-android24-clang
+        run: cargo build --release --target ${{ matrix.target }} -p fricap --features frida-devkit
+      - name: Pack KernelSU ZIP
+        run: |
+          mkdir -p stage/bin stage/share/fritap dist
+          cp module/module.prop module/customize.sh module/service.sh module/action.sh module/uninstall.sh stage/
+          cp target/${{ matrix.target }}/release/fricap stage/bin/fricap
+          cp assets/fritap/${{ matrix.tcpdump }} stage/bin/tcpdump
+          cp assets/fritap/*.js assets/fritap/*.json assets/fritap/*.dat stage/share/fritap/
+          cp -r module/webroot stage/webroot
+          chmod 755 stage/bin/* stage/*.sh
+          (cd stage && zip -r ../dist/friCap-v0.1.0-${{ matrix.arch }}.zip .)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: friCap-${{ matrix.arch }}
+          path: dist/friCap-v0.1.0-${{ matrix.arch }}.zip
