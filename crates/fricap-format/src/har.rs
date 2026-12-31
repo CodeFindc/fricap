@@ -37,10 +37,22 @@ pub fn export_har(flows: &[Flow], include_bodies: bool) -> Result<String> {
             "bodySize": req.body_size,
         });
         if include_bodies && !req.body.is_empty() {
-            req_obj["postData"] = json!({
-                "mimeType": req.content_type,
-                "text": String::from_utf8_lossy(&req.body),
-            });
+            match std::str::from_utf8(&req.body) {
+                Ok(text) => {
+                    req_obj["postData"] = json!({
+                        "mimeType": req.content_type,
+                        "text": text,
+                    });
+                }
+                Err(_) => {
+                    use base64::Engine;
+                    req_obj["postData"] = json!({
+                        "mimeType": req.content_type,
+                        "text": base64::engine::general_purpose::STANDARD.encode(&req.body),
+                        "encoding": "base64",
+                    });
+                }
+            }
         }
 
         let resp_obj = if let Some(ref resp) = flow.response {
@@ -55,7 +67,17 @@ pub fn export_har(flows: &[Flow], include_bodies: bool) -> Result<String> {
                 "mimeType": resp.content_type,
             });
             if include_bodies && !resp.body.is_empty() {
-                content["text"] = json!(String::from_utf8_lossy(&resp.body));
+                match std::str::from_utf8(&resp.body) {
+                    Ok(text) => {
+                        content["text"] = json!(text);
+                    }
+                    Err(_) => {
+                        use base64::Engine;
+                        content["text"] =
+                            json!(base64::engine::general_purpose::STANDARD.encode(&resp.body));
+                        content["encoding"] = json!("base64");
+                    }
+                }
             }
             json!({
                 "status": resp.status_code,

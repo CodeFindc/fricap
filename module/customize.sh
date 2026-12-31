@@ -30,6 +30,9 @@ fi
 if [ -f "$BIN_DIR/tcpdump" ]; then
   chmod 0755 "$BIN_DIR/tcpdump"
 fi
+if [ -f "$BIN_DIR/ecapture" ]; then
+  chmod 0755 "$BIN_DIR/ecapture"
+fi
 
 # Ensure lifecycle scripts are executable
 for s in service.sh action.sh uninstall.sh; do

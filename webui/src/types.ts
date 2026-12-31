@@ -3,9 +3,12 @@ export type Severity = 'critical' | 'high' | 'medium' | 'low' | 'info';
 export type PresetId = 'standard' | 'flutter_cronet_quic' | 'full_pcapng' | 'pairip_safe' | 'custom';
 
 export interface DeviceMode {
-  mode: 'local' | 'remote';
+  mode: 'local' | 'remote' | 'ebpf';
   address?: string;
   token?: string;
+  interface?: string;
+  text_source?: 'pcapng' | 'hook';
+  libssl?: string;
 }
 
 export interface AgentConfig {
@@ -38,6 +41,7 @@ export interface AgentConfig {
 
 export interface CaptureSessionOptions {
   target_package: string;
+  target_uid?: number | null;
   target_pids: number[];
   also_packages: string[];
   spawn: boolean;
@@ -91,6 +95,8 @@ export interface PackageInfo {
   running: boolean;
   pids: number[];
   uid: number;
+  userId?: number;
+  isClone?: boolean;
 }
 
 export interface LibraryHint {
@@ -204,10 +210,36 @@ export interface FlowDetail {
     ws_frames?: Array<{ direction: string; opcode: string; payload_len: number; preview: string; timestamp: number }>;
   };
   request_body?: BodyView | null;
+  request_body_base64?: string | null;
+  request_body_is_binary?: boolean;
   response_body?: BodyView | null;
   raw_hexdump: string;
   curl: string;
   findings: Finding[];
+}
+
+export interface ReplayResult {
+  status_code: number;
+  status_text: string;
+  http_version: string;
+  duration_ms: number;
+  size_bytes: number;
+  effective_url: string;
+  remote_addr: string;
+  headers: Record<string, string>;
+  raw_header_blocks: string[];
+  body: BodyView;
+  body_base64?: string | null;
+  curl: string;
+}
+
+export interface ExportResult {
+  ok: boolean;
+  path: string;
+  format?: string;
+  size_bytes: number;
+  file_count: number;
+  files?: string[];
 }
 
 export interface DigestReport {

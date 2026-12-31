@@ -2,7 +2,8 @@ param(
     [string]$Arch = "arm64",
     [string]$Version = "v0.1.0",
     [switch]$SkipWebUi,
-    [switch]$SkipRust
+    [switch]$SkipRust,
+    [switch]$IncludeFrida
 )
 
 $ErrorActionPreference = "Stop"
@@ -21,7 +22,13 @@ if (-not $SkipWebUi) {
     Write-Host "[1/4] Building mobile WebUI -> module/webroot ..."
     Push-Location (Join-Path $RepoRoot "webui")
     try {
-        & pnpm run build
+        if (Get-Command pnpm -ErrorAction SilentlyContinue) {
+            & pnpm run build
+        } elseif (Get-Command npm.cmd -ErrorAction SilentlyContinue) {
+            & npm.cmd run build
+        } else {
+            & npm run build
+        }
         if ($LASTEXITCODE -ne 0) { throw "WebUI build failed" }
     } finally {
         Pop-Location
@@ -29,10 +36,16 @@ if (-not $SkipWebUi) {
 }
 
 if (-not $SkipRust) {
-    Write-Host "[2/4] Cross-compiling Rust binary ($TargetTriple, --features frida-devkit) ..."
+    $CargoArgs = @("build", "--release", "--target", $TargetTriple, "-p", "fricap")
+    if ($IncludeFrida) {
+        $CargoArgs += @("--features", "frida-devkit")
+        Write-Host "[2/4] Cross-compiling Rust binary ($TargetTriple, --features frida-devkit) ..."
+    } else {
+        Write-Host "[2/4] Cross-compiling Rust binary ($TargetTriple, pure eBPF / zero Frida) ..."
+    }
     Push-Location $RepoRoot
     try {
-        & (Join-Path $CargoBin "cargo.exe") build --release --target $TargetTriple -p fricap --features frida-devkit
+        & (Join-Path $CargoBin "cargo.exe") @CargoArgs
         if ($LASTEXITCODE -ne 0) { throw "cargo Android build failed" }
     } finally {
         Pop-Location
@@ -65,17 +78,29 @@ if (Test-Path $TcpdumpSrc) {
     Copy-Item $TcpdumpSrc (Join-Path $StageDir "bin\tcpdump")
 }
 
-# Copy friTap agent bundles & attribution databases
-foreach ($a in @(
-    "fritap_agent.js",
-    "fritap_memscan.js",
+# Copy eCapture (eBPF uprobe backend) binary if present in local cache
+$EcapArchPattern = if ($Arch -eq "x86_64") { "*android-amd64*" } else { "*android-arm64*" }
+$EcapCandidate = Get-ChildItem (Join-Path $RepoRoot ".cache\toolchain\ecapture") -Directory -Filter $EcapArchPattern -ErrorAction SilentlyContinue | Select-Object -First 1
+if ($EcapCandidate) {
+    $EcapBin = Join-Path $EcapCandidate.FullName "ecapture"
+    if (Test-Path $EcapBin) {
+        Copy-Item $EcapBin (Join-Path $StageDir "bin\ecapture")
+    }
+}
+
+# Copy attribution databases (and optional Frida agent bundles only when -IncludeFrida)
+$AssetFiles = @(
     "default_patterns.json",
     "default_mtproto.json",
     "sdk_signatures.json",
     "trackers.json",
     "public_suffix_list.dat",
     "manifest.json"
-)) {
+)
+if ($IncludeFrida) {
+    $AssetFiles += @("fritap_agent.js", "fritap_memscan.js")
+}
+foreach ($a in $AssetFiles) {
     $p = Join-Path $AssetsSrc $a
     if (Test-Path $p) {
         Copy-Item $p (Join-Path $StageDir "share\fritap\$a")
@@ -98,7 +123,7 @@ if (Test-Path $ZipPath) { Remove-Item -Force $ZipPath }
 import os, sys, zipfile
 stage = sys.argv[1]
 out_zip = sys.argv[2]
-exec_names = {'fricap', 'tcpdump', 'customize.sh', 'service.sh', 'action.sh', 'uninstall.sh'}
+exec_names = {'fricap', 'tcpdump', 'ecapture', 'customize.sh', 'service.sh', 'action.sh', 'uninstall.sh'}
 with zipfile.ZipFile(out_zip, 'w', compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
     for root, dirs, files in os.walk(stage):
         for fn in sorted(files):
@@ -121,7 +146,7 @@ if ($LASTEXITCODE -ne 0) { throw "ZIP packaging failed" }
 import sys, zipfile
 z = zipfile.ZipFile(sys.argv[1])
 names = z.namelist()
-for req in ['module.prop', 'customize.sh', 'service.sh', 'action.sh', 'bin/fricap', 'share/fritap/fritap_agent.js', 'webroot/index.html']:
+for req in ['module.prop', 'customize.sh', 'service.sh', 'action.sh', 'bin/fricap', 'bin/ecapture', 'share/fritap/sdk_signatures.json', 'webroot/index.html']:
     assert req in names, f'missing {req}'
 for sh in ['module.prop', 'customize.sh', 'service.sh', 'action.sh', 'uninstall.sh']:
     data = z.read(sh)

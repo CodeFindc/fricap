@@ -1,4 +1,5 @@
 mod api;
+mod replay;
 mod state;
 mod uds_client;
 
@@ -206,7 +207,44 @@ async fn run_daemon(
             warn!("PC collab enabled but token is shorter than 16 chars; refusing to open loopback TCP port");
         }
 
-        axum::serve(listener, router).await?;
+        let shutdown_state = state.clone();
+        axum::serve(listener, router)
+            .with_graceful_shutdown(async move {
+                let mut sigterm = tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::terminate(),
+                )
+                .ok();
+                let mut sigint = tokio::signal::unix::signal(
+                    tokio::signal::unix::SignalKind::interrupt(),
+                )
+                .ok();
+                tokio::select! {
+                    _ = async {
+                        if let Some(ref mut s) = sigterm {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        info!("fricapd received SIGTERM; finalizing active capture before exit");
+                    }
+                    _ = async {
+                        if let Some(ref mut s) = sigint {
+                            s.recv().await;
+                        } else {
+                            std::future::pending::<()>().await;
+                        }
+                    } => {
+                        info!("fricapd received SIGINT; finalizing active capture before exit");
+                    }
+                }
+                if shutdown_state.active.read().is_some() {
+                    let st = shutdown_state.clone();
+                    let _ = tokio::task::spawn_blocking(move || st.stop_capture()).await;
+                }
+            })
+            .await?;
+        let _ = std::fs::remove_file(&sock);
         Ok(())
     }
 
@@ -295,7 +333,14 @@ fn run_doctor(assets_dir: PathBuf) -> Result<()> {
     let patterns = assets_dir.join("default_patterns.json").exists();
     let sigs = assets_dir.join("sdk_signatures.json").exists();
     let trackers = assets_dir.join("trackers.json").exists();
-    let tcpdump = assets_dir.join("tcpdump_arm64_android").exists();
+    let tcpdump = assets_dir.join("tcpdump_arm64_android").exists()
+        || assets_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|m| m.join("bin/tcpdump").exists())
+            .unwrap_or(false);
+    let has_ecapture = fricap_frida::detect_ecapture_binary(std::path::Path::new(DEFAULT_DATA_DIR)).is_some();
+    let has_ebpf_uprobe = fricap_frida::detect_ebpf_uprobe_support();
     println!(
         "{}",
         serde_json::to_string_pretty(&serde_json::json!({
@@ -307,6 +352,8 @@ fn run_doctor(assets_dir: PathBuf) -> Result<()> {
             "sdk_signatures_json": sigs,
             "trackers_json": trackers,
             "tcpdump_arm64_android": tcpdump,
+            "ecapture_binary": has_ecapture,
+            "ebpf_uprobe_supported": has_ebpf_uprobe,
             "frida_devkit_linked": cfg!(all(feature = "frida-devkit", target_os = "android")),
         }))?
     );

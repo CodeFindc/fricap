@@ -8,21 +8,22 @@ use std::time::{Duration, Instant};
 use anyhow::{anyhow, Context, Result};
 use bytes::Bytes;
 use chrono::Utc;
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use tokio::sync::broadcast;
 use tracing::{info, warn};
 use uuid::Uuid;
 
 use fricap_analysis::{
-    analyze_flow, analyze_flows, AnalysisOptions, AttributionEngine,
+    analyze_flow, analyze_flows, build_digest, AnalysisOptions, AttributionEngine,
 };
 use fricap_format::{
-    export_har, export_markdown, wrap_pcap_with_keylog_to_pcapng, PcapngWriter, TapReader, TapWriter,
+    export_curl_script, export_har, export_markdown, flow_to_full_json,
+    wrap_pcap_with_keylog_to_pcapng, PcapngWriter, SimpleZipWriter, TapReader, TapWriter,
 };
 use fricap_frida::{
     AgentEvent, CaptureBackend, CaptureHandle, CaptureSessionOptions, DeviceMode,
-    SessionRuntimeEvent,
+    EcaptureBackend, SessionRuntimeEvent,
 };
 use fricap_proto::collector::now_epoch;
 use fricap_proto::{
@@ -70,7 +71,7 @@ fn default_lang() -> String {
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
-            device_mode: DeviceMode::Local,
+            device_mode: DeviceMode::default(),
             max_flows_in_memory: 4000,
             max_saved_sessions: 30,
             default_show_values: false,
@@ -143,6 +144,13 @@ pub struct ActiveCapture {
     pub last_notify_at: Option<Instant>,
 }
 
+pub struct ExportOutcome {
+    pub path: PathBuf,
+    pub size_bytes: u64,
+    pub file_count: usize,
+    pub files: Vec<String>,
+}
+
 pub enum DownloadArtifact {
     File { filename: String, path: PathBuf },
     Bytes { filename: String, bytes: Vec<u8> },
@@ -179,6 +187,7 @@ pub struct AppState {
     pub settings: Arc<RwLock<AppSettings>>,
     pub attribution: Arc<AttributionEngine>,
     pub active: Arc<RwLock<Option<ActiveCapture>>>,
+    pub finalize_lock: Arc<Mutex<()>>,
     pub cached_sessions: Arc<RwLock<BTreeMap<String, LoadedSession>>>,
     pub cached_session_order: Arc<RwLock<VecDeque<String>>>,
     pub events_tx: broadcast::Sender<StreamEvent>,
@@ -227,7 +236,7 @@ impl AppState {
 
         let (events_tx, _) = broadcast::channel(1024);
 
-        Ok(Self {
+        let st = Self {
             data_dir,
             assets_dir,
             export_dir,
@@ -235,11 +244,58 @@ impl AppState {
             settings: Arc::new(RwLock::new(settings)),
             attribution: Arc::new(attribution),
             active: Arc::new(RwLock::new(None)),
+            finalize_lock: Arc::new(Mutex::new(())),
             cached_sessions: Arc::new(RwLock::new(BTreeMap::new())),
             cached_session_order: Arc::new(RwLock::new(VecDeque::new())),
             events_tx,
             backend,
-        })
+        };
+        st.reconcile_stale_running_sessions();
+        Ok(st)
+    }
+
+    /// Marks any on-disk session left in `"running"` state from a prior daemon crash,
+    /// kill, or device reboot as `"stopped"` so zombie "运行中" entries never persist.
+    pub fn reconcile_stale_running_sessions(&self) {
+        let active_id = self.active.read().as_ref().map(|a| a.meta.id.clone());
+        let sessions_dir = self.data_dir.join("sessions");
+        let Ok(entries) = fs::read_dir(&sessions_dir) else {
+            return;
+        };
+        let mut repaired = 0usize;
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if !p.is_dir() {
+                continue;
+            }
+            let meta_path = p.join("meta.json");
+            let Ok(raw) = fs::read_to_string(&meta_path) else {
+                continue;
+            };
+            let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw) else {
+                continue;
+            };
+            if meta.state == "running" && active_id.as_deref() != Some(meta.id.as_str()) {
+                meta.state = "stopped".to_string();
+                if meta.ended_at.is_none() {
+                    meta.ended_at = Some(now_epoch());
+                }
+                if meta.note.is_empty() {
+                    meta.note = "会话未正常停止（守护进程已重启），状态已自动修复".to_string();
+                }
+                meta.disk_bytes = dir_size(&p);
+                meta.has_pcapng = p.join("traffic.pcapng").exists();
+                if let Ok(text) = serde_json::to_string_pretty(&meta) {
+                    let _ = fs::write(&meta_path, text);
+                }
+                self.cached_sessions.write().remove(&meta.id);
+                self.cached_session_order.write().retain(|id| id != &meta.id);
+                repaired += 1;
+            }
+        }
+        if repaired > 0 {
+            warn!(repaired, "reconciled stale running sessions on disk to stopped");
+        }
     }
 
     pub fn save_settings(&self, new_settings: AppSettings) -> Result<()> {
@@ -314,6 +370,8 @@ impl AppState {
 
     pub fn list_sessions(&self) -> Vec<SessionMeta> {
         let mut map: BTreeMap<String, SessionMeta> = BTreeMap::new();
+        let active_meta = self.active.read().as_ref().map(|a| a.meta.clone());
+        let active_id = active_meta.as_ref().map(|m| m.id.as_str());
 
         // Disk sessions
         if let Ok(entries) = fs::read_dir(self.data_dir.join("sessions")) {
@@ -325,6 +383,17 @@ impl AppState {
                 let meta_path = p.join("meta.json");
                 if let Ok(raw) = fs::read_to_string(&meta_path) {
                     if let Ok(mut meta) = serde_json::from_str::<SessionMeta>(&raw) {
+                        // Defensive self-healing: any on-disk "running" session that is not the
+                        // currently active in-memory capture cannot actually be running.
+                        if meta.state == "running" && active_id != Some(meta.id.as_str()) {
+                            meta.state = "stopped".to_string();
+                            if meta.ended_at.is_none() {
+                                meta.ended_at = Some(now_epoch());
+                            }
+                            if let Ok(text) = serde_json::to_string_pretty(&meta) {
+                                let _ = fs::write(&meta_path, text);
+                            }
+                        }
                         meta.disk_bytes = dir_size(&p);
                         meta.has_pcapng = p.join("traffic.pcapng").exists();
                         map.insert(meta.id.clone(), meta);
@@ -334,8 +403,8 @@ impl AppState {
         }
 
         // Overlay active session
-        if let Some(ref act) = *self.active.read() {
-            map.insert(act.meta.id.clone(), act.meta.clone());
+        if let Some(meta) = active_meta {
+            map.insert(meta.id.clone(), meta);
         }
 
         let mut list: Vec<SessionMeta> = map.into_values().collect();
@@ -381,6 +450,15 @@ impl AppState {
             return Err(anyhow!("session not found: {session_id}"));
         }
         let mut meta: SessionMeta = serde_json::from_str(&fs::read_to_string(&meta_path)?)?;
+        if meta.state == "running" {
+            meta.state = "stopped".to_string();
+            if meta.ended_at.is_none() {
+                meta.ended_at = Some(now_epoch());
+            }
+            if let Ok(text) = serde_json::to_string_pretty(&meta) {
+                let _ = fs::write(&meta_path, text);
+            }
+        }
         meta.disk_bytes = dir_size(&sdir);
         meta.has_pcapng = sdir.join("traffic.pcapng").exists();
 
@@ -513,13 +591,21 @@ impl AppState {
         }
 
         let started_at = now_epoch();
-        let meta = SessionMeta {
-            id: session_id.clone(),
-            name: if opts.target_package.is_empty() {
-                "capture".to_string()
+        let session_name = if opts.target_package.is_empty() {
+            "capture".to_string()
+        } else if let Some(uid) = opts.target_uid {
+            let user_id = uid / 100_000;
+            if user_id > 0 {
+                format!("{} [分身 {}]", opts.target_package, user_id)
             } else {
                 opts.target_package.clone()
-            },
+            }
+        } else {
+            opts.target_package.clone()
+        };
+        let meta = SessionMeta {
+            id: session_id.clone(),
+            name: session_name,
             package: opts.target_package.clone(),
             preset: format!("{:?}", opts.preset).to_ascii_lowercase(),
             state: "running".to_string(),
@@ -596,18 +682,37 @@ impl AppState {
         }
 
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<SessionRuntimeEvent>();
-        let handle = if let Some(ref backend) = self.backend {
+        let use_ebpf = !self.is_mock_mode
+            && (matches!(opts.device_mode, DeviceMode::Ebpf { .. }) || self.backend.is_none());
+        let handle = if use_ebpf {
+            let ecap = EcaptureBackend::new(self.data_dir.clone());
+            match ecap.start(opts.clone(), String::new(), None, Vec::new(), tx) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&sdir);
+                    return Err(e);
+                }
+            }
+        } else if let Some(ref backend) = self.backend {
             let agent_js = self.load_agent_js()?;
             let memscan_js = if opts.enable_memscan {
                 self.load_memscan_js()
             } else {
                 None
             };
-            Some(backend.start(opts.clone(), agent_js, memscan_js, custom_scripts_js, tx)?)
+            match backend.start(opts.clone(), agent_js, memscan_js, custom_scripts_js, tx) {
+                Ok(h) => Some(h),
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&sdir);
+                    return Err(e);
+                }
+            }
         } else {
             None
         };
+        let has_live_handle = handle.is_some();
 
+        let duration_secs = opts.duration_secs.filter(|&s| s > 0);
         let max_flows = self.settings.read().max_flows_in_memory;
         let mut collector = FlowCollector::with_max_flows(max_flows);
         collector.package_name = opts.target_package.clone();
@@ -635,7 +740,28 @@ impl AppState {
         });
 
         let state = self.clone();
-        if self.backend.is_some() {
+        if let Some(secs) = duration_secs {
+            let timer_state = self.clone();
+            let timer_sid = session_id.clone();
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_secs(secs)).await;
+                let still_same = timer_state
+                    .active
+                    .read()
+                    .as_ref()
+                    .map(|a| a.meta.id == timer_sid)
+                    .unwrap_or(false);
+                if still_same {
+                    info!(session_id = %timer_sid, secs, "capture duration reached; auto-stopping");
+                    let _ = timer_state.events_tx.send(StreamEvent::Console {
+                        level: "info".into(),
+                        text: format!("已达到预设抓包时长 {secs}s，正在自动优雅停止..."),
+                    });
+                    let _ = tokio::task::spawn_blocking(move || timer_state.stop_capture()).await;
+                }
+            });
+        }
+        if has_live_handle {
             tokio::spawn(async move {
                 while let Some(ev) = rx.recv().await {
                     state.process_runtime_event(ev);
@@ -850,18 +976,39 @@ impl AppState {
     }
 
     pub fn stop_capture(&self) -> Result<SessionMeta> {
-        // Extract handle before dropping lock so blocking join never deadlocks message callbacks.
-        let handle = {
+        // Extract handle & session ID before dropping lock so blocking join never deadlocks message callbacks.
+        let (sid, handle) = {
             let mut guard = self.active.write();
-            guard.as_mut().and_then(|a| a.handle.take())
+            let sid = guard.as_ref().map(|a| a.meta.id.clone());
+            let handle = guard.as_mut().and_then(|a| a.handle.take());
+            (sid, handle)
         };
         if let Some(h) = handle {
             let _ = h.stop();
         }
-        self.finalize_active("stopped")
+        // Serialize against any concurrent `finalize_active("stopped")` triggered by the
+        // runtime event loop when `h.stop()` causes eCapture to exit, so we never read a
+        // half-written or stale `"state": "running"` meta.json from disk.
+        let _fin_guard = self.finalize_lock.lock();
+        match self.finalize_active_locked("stopped") {
+            Ok(meta) => Ok(meta),
+            Err(e) => {
+                if let Some(id) = sid {
+                    if let Ok(loaded) = self.load_session(&id) {
+                        return Ok(loaded.meta);
+                    }
+                }
+                Err(e)
+            }
+        }
     }
 
     fn finalize_active(&self, reason: &str) -> Result<SessionMeta> {
+        let _fin_guard = self.finalize_lock.lock();
+        self.finalize_active_locked(reason)
+    }
+
+    fn finalize_active_locked(&self, reason: &str) -> Result<SessionMeta> {
         let opt = self.active.write().take();
         let Some(mut act) = opt else {
             return Err(anyhow!("当前没有正在运行的抓包会话"));
@@ -1019,11 +1166,325 @@ impl AppState {
         Ok(marker)
     }
 
+    /// Builds a complete JSON document containing all captured data for a session:
+    /// metadata, digest, TLS keylogs, unmasked findings, and every flow with full
+    /// request/response headers, decoded text + base64 bodies, raw hex chunks, TLS & SDK attribution.
+    pub fn build_full_session_json(&self, session_id: &str) -> Result<String> {
+        let loaded = self.load_session(session_id)?;
+        let unmasked_findings = analyze_flows(
+            &loaded.flows,
+            &AnalysisOptions {
+                show_values: true,
+                ..Default::default()
+            },
+        );
+        let mut fbf_unmasked: BTreeMap<String, Vec<Finding>> = BTreeMap::new();
+        for f in &unmasked_findings {
+            fbf_unmasked
+                .entry(f.flow_id.clone())
+                .or_default()
+                .push(f.clone());
+        }
+        let digest = build_digest(&loaded.flows, &unmasked_findings, &self.attribution);
+        let flows_json: Vec<serde_json::Value> = loaded
+            .flows
+            .iter()
+            .enumerate()
+            .map(|(i, flow)| {
+                let rf = format!("f{}", i + 1);
+                let fnd = fbf_unmasked
+                    .get(&flow.flow_id)
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                flow_to_full_json(flow, Some(&rf), fnd)
+            })
+            .collect();
+
+        let doc = serde_json::json!({
+            "exported_at": Utc::now().to_rfc3339(),
+            "generator": format!("friCap {}", env!("CARGO_PKG_VERSION")),
+            "meta": loaded.meta,
+            "digest": digest,
+            "keylogs": loaded.keylogs,
+            "findings": unmasked_findings,
+            "flows": flows_json,
+        });
+        Ok(serde_json::to_string_pretty(&doc)?)
+    }
+
+    fn append_session_to_zip(
+        &self,
+        zip: &mut SimpleZipWriter,
+        prefix: &str,
+        session_id: &str,
+        include_bodies: bool,
+    ) -> Result<Vec<String>> {
+        let loaded = self.load_session(session_id)?;
+        let sdir = self.session_dir_safe(session_id)?;
+        let mut added = Vec::new();
+        let p = |name: &str| {
+            if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            }
+        };
+
+        let unmasked_findings = analyze_flows(
+            &loaded.flows,
+            &AnalysisOptions {
+                show_values: true,
+                ..Default::default()
+            },
+        );
+        let digest = build_digest(&loaded.flows, &unmasked_findings, &self.attribution);
+
+        let readme = format!(
+            "friCap Full Capture Export\n\
+             Session ID : {id}\n\
+             Name       : {name}\n\
+             Package    : {pkg}\n\
+             Flows      : {flows}\n\
+             TLS Keys   : {keys}\n\
+             Findings   : {findings}\n\
+             Exported   : {ts}\n\n\
+             Files included:\n\
+             - meta.json       : Session metadata, libraries, phases, stats\n\
+             - flows_full.json : Complete dump of all flows (headers, text+base64 bodies, raw hex chunks, TLS, SDK attribution, WS frames)\n\
+             - traffic.har     : HAR 1.2 archive (import into Chrome DevTools / Reqable / Charles / Proxyman)\n\
+             - traffic.pcapng  : Self-decrypting PCAPNG with embedded TLS Keylog DSB (open directly in Wireshark)\n\
+             - keys.log        : NSS SSLKEYLOGFILE (TLS secrets)\n\
+             - findings.json   : Security & privacy findings (full values)\n\
+             - digest.json     : Host / Endpoint / SDK / Tracker summary\n\
+             - report.md       : Human-readable Markdown analysis report\n\
+             - requests.sh     : All HTTP/HTTPS requests as runnable cURL commands\n\
+             - capture.tap     : Native friTap archive (if present)\n\
+             - raw.pcap        : Raw tcpdump capture (if enabled)\n",
+            id = loaded.meta.id,
+            name = loaded.meta.name,
+            pkg = loaded.meta.package,
+            flows = loaded.flows.len(),
+            keys = loaded.keylogs.len(),
+            findings = unmasked_findings.len(),
+            ts = Utc::now().to_rfc3339(),
+        );
+        let readme_path = p("README.txt");
+        zip.add_file(&readme_path, readme.as_bytes())?;
+        added.push(readme_path);
+
+        let meta_path = p("meta.json");
+        zip.add_file(
+            &meta_path,
+            serde_json::to_string_pretty(&loaded.meta)?.as_bytes(),
+        )?;
+        added.push(meta_path);
+
+        let full_json = self.build_full_session_json(session_id)?;
+        let full_json_path = p("flows_full.json");
+        zip.add_file(&full_json_path, full_json.as_bytes())?;
+        added.push(full_json_path);
+
+        let har = export_har(&loaded.flows, include_bodies)?;
+        let har_path = p("traffic.har");
+        zip.add_file(&har_path, har.as_bytes())?;
+        added.push(har_path);
+
+        let findings_path = p("findings.json");
+        zip.add_file(
+            &findings_path,
+            serde_json::to_string_pretty(&unmasked_findings)?.as_bytes(),
+        )?;
+        added.push(findings_path);
+
+        let digest_path = p("digest.json");
+        zip.add_file(
+            &digest_path,
+            serde_json::to_string_pretty(&digest)?.as_bytes(),
+        )?;
+        added.push(digest_path);
+
+        let md = export_markdown(&loaded.meta.package, &loaded.flows, &unmasked_findings);
+        let md_path = p("report.md");
+        zip.add_file(&md_path, md.as_bytes())?;
+        added.push(md_path);
+
+        let curl_sh = export_curl_script(&loaded.flows);
+        let curl_path = p("requests.sh");
+        zip.add_file(&curl_path, curl_sh.as_bytes())?;
+        added.push(curl_path);
+
+        if !loaded.keylogs.is_empty() {
+            let keys_path = p("keys.log");
+            zip.add_file(&keys_path, loaded.keylogs.join("\n").as_bytes())?;
+            added.push(keys_path);
+        }
+
+        // Self-decrypting PCAPNG (reuse disk file if present, otherwise synthesize into temp file)
+        let pcapng_disk = sdir.join("traffic.pcapng");
+        let pcapng_bytes = if pcapng_disk.exists() {
+            fs::read(&pcapng_disk).ok()
+        } else if !loaded.flows.is_empty() || !loaded.keylogs.is_empty() {
+            let tmp = tempfile::NamedTempFile::new().ok();
+            tmp.and_then(|tf| {
+                let mut pw = PcapngWriter::create_synthetic(tf.path()).ok()?;
+                let _ = pw.write_keylog_dsb(&loaded.keylogs);
+                for flow in &loaded.flows {
+                    let _ = pw.write_flow_plaintext(flow);
+                }
+                let _ = pw.flush();
+                fs::read(tf.path()).ok()
+            })
+        } else {
+            None
+        };
+        if let Some(bytes) = pcapng_bytes {
+            let pcapng_path = p("traffic.pcapng");
+            zip.add_file(&pcapng_path, &bytes)?;
+            added.push(pcapng_path);
+        }
+
+        // Include raw disk artifacts if present
+        for raw_name in ["capture.tap", "raw.pcap", "phases.jsonl"] {
+            let disk_path = sdir.join(raw_name);
+            if disk_path.exists() {
+                if let Ok(bytes) = fs::read(&disk_path) {
+                    if !bytes.is_empty() {
+                        let zpath = p(raw_name);
+                        zip.add_file(&zpath, &bytes)?;
+                        added.push(zpath);
+                    }
+                }
+            }
+        }
+
+        Ok(added)
+    }
+
+    pub fn build_session_full_zip(
+        &self,
+        session_id: &str,
+        include_bodies: bool,
+    ) -> Result<(Vec<u8>, Vec<String>)> {
+        let mut zip = SimpleZipWriter::new();
+        let files = self.append_session_to_zip(&mut zip, "", session_id, include_bodies)?;
+        Ok((zip.finish(), files))
+    }
+
+    pub fn build_all_sessions_zip(&self) -> Result<(Vec<u8>, usize, Vec<String>)> {
+        let sessions = self.list_sessions();
+        if sessions.is_empty() {
+            return Err(anyhow!("当前没有任何可导出的会话"));
+        }
+        let mut zip = SimpleZipWriter::new();
+        let mut all_files = Vec::new();
+        let mut exported_sessions = 0usize;
+        for s in &sessions {
+            if let Ok(files) = self.append_session_to_zip(&mut zip, &s.id, &s.id, true) {
+                all_files.extend(files);
+                exported_sessions += 1;
+            }
+        }
+        if exported_sessions == 0 {
+            return Err(anyhow!("没有可导出的会话数据"));
+        }
+        let index_json = serde_json::to_string_pretty(&sessions)?;
+        zip.add_file("sessions_index.json", index_json.as_bytes())?;
+        all_files.push("sessions_index.json".to_string());
+        Ok((zip.finish(), exported_sessions, all_files))
+    }
+
+    pub fn export_all_sessions(&self) -> Result<ExportOutcome> {
+        fs::create_dir_all(&self.export_dir)?;
+        let (bytes, _sess_count, files) = self.build_all_sessions_zip()?;
+        let ts = Utc::now().format("%Y%m%d-%H%M%S");
+        let dst = self
+            .export_dir
+            .join(format!("friCap-all-sessions-{ts}.zip"));
+        fs::write(&dst, &bytes)?;
+        Ok(ExportOutcome {
+            path: dst,
+            size_bytes: bytes.len() as u64,
+            file_count: files.len(),
+            files,
+        })
+    }
+
+    pub fn export_single_flow_json(&self, session_id: &str, flow_ref: &str) -> Result<ExportOutcome> {
+        let loaded = self.load_session(session_id)?;
+        let found = if let Some(num_str) = flow_ref.strip_prefix('f') {
+            num_str
+                .parse::<usize>()
+                .ok()
+                .and_then(|n| loaded.flows.get(n.saturating_sub(1)).map(|f| (n, f)))
+                .or_else(|| {
+                    loaded
+                        .flows
+                        .iter()
+                        .enumerate()
+                        .find(|(_, f)| f.flow_id == flow_ref)
+                        .map(|(i, f)| (i + 1, f))
+                })
+        } else {
+            loaded
+                .flows
+                .iter()
+                .enumerate()
+                .find(|(_, f)| f.flow_id == flow_ref)
+                .map(|(i, f)| (i + 1, f))
+        };
+        let Some((idx, flow)) = found else {
+            return Err(anyhow!("未找到指定的流量记录: {flow_ref}"));
+        };
+        let fnd = analyze_flow(
+            flow,
+            &AnalysisOptions {
+                show_values: true,
+                ..Default::default()
+            },
+        );
+        let rf = format!("f{idx}");
+        let doc = flow_to_full_json(flow, Some(&rf), &fnd);
+        let text = serde_json::to_string_pretty(&doc)?;
+        let dest_dir = self.export_dir.join(session_id);
+        fs::create_dir_all(&dest_dir)?;
+        let fname = format!("flow-{rf}.json");
+        let dst = dest_dir.join(&fname);
+        fs::write(&dst, text.as_bytes())?;
+        Ok(ExportOutcome {
+            path: dst,
+            size_bytes: text.len() as u64,
+            file_count: 1,
+            files: vec![fname],
+        })
+    }
+
     /// Prepares an artifact for HTTP streaming download without duplicating files into
     /// shared `/sdcard/Download/friCap/` storage.
     pub fn prepare_download_artifact(&self, session_id: &str, format: &str) -> Result<DownloadArtifact> {
         let sdir = self.session_dir_safe(session_id)?;
         match format {
+            "all" | "zip" => {
+                let (bytes, _) = self.build_session_full_zip(session_id, true)?;
+                Ok(DownloadArtifact::Bytes {
+                    filename: format!("{session_id}-full.zip"),
+                    bytes,
+                })
+            }
+            "json" => {
+                let text = self.build_full_session_json(session_id)?;
+                Ok(DownloadArtifact::Bytes {
+                    filename: format!("{session_id}-full.json"),
+                    bytes: text.into_bytes(),
+                })
+            }
+            "curl" | "sh" => {
+                let loaded = self.load_session(session_id)?;
+                let script = export_curl_script(&loaded.flows);
+                Ok(DownloadArtifact::Bytes {
+                    filename: format!("{session_id}-requests.sh"),
+                    bytes: script.into_bytes(),
+                })
+            }
             "tap" => {
                 let src = sdir.join("capture.tap");
                 if !src.exists() {
@@ -1077,13 +1538,43 @@ impl AppState {
         }
     }
 
-    pub fn export_session(&self, session_id: &str, format: &str, include_bodies: bool) -> Result<PathBuf> {
+    pub fn export_session(
+        &self,
+        session_id: &str,
+        format: &str,
+        include_bodies: bool,
+    ) -> Result<ExportOutcome> {
         let loaded = self.load_session(session_id)?;
         let sdir = self.session_dir_safe(session_id)?;
+        fs::create_dir_all(&self.export_dir)?;
         let dest_dir = self.export_dir.join(session_id);
         fs::create_dir_all(&dest_dir)?;
 
+        if matches!(format, "all" | "zip") {
+            let (bytes, files) = self.build_session_full_zip(session_id, include_bodies)?;
+            let dst = self.export_dir.join(format!("{session_id}-full.zip"));
+            fs::write(&dst, &bytes)?;
+            return Ok(ExportOutcome {
+                path: dst,
+                size_bytes: bytes.len() as u64,
+                file_count: files.len(),
+                files,
+            });
+        }
+
         let out_path = match format {
+            "json" => {
+                let dst = dest_dir.join(format!("{session_id}-full.json"));
+                let text = self.build_full_session_json(session_id)?;
+                fs::write(&dst, text)?;
+                dst
+            }
+            "curl" | "sh" => {
+                let dst = dest_dir.join(format!("{session_id}-requests.sh"));
+                let script = export_curl_script(&loaded.flows);
+                fs::write(&dst, script)?;
+                dst
+            }
             "tap" => {
                 let src = sdir.join("capture.tap");
                 let dst = dest_dir.join(format!("{session_id}.tap"));
@@ -1124,7 +1615,17 @@ impl AppState {
             }
             other => return Err(anyhow!("不支持的导出格式: {other}")),
         };
-        Ok(out_path)
+        let size_bytes = fs::metadata(&out_path).map(|m| m.len()).unwrap_or(0);
+        let fname = out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        Ok(ExportOutcome {
+            path: out_path,
+            size_bytes,
+            file_count: 1,
+            files: vec![fname],
+        })
     }
 
     pub fn seed_demo_session_if_empty(&self) {

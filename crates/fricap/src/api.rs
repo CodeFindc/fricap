@@ -30,6 +30,7 @@ use fricap_proto::{
     Severity,
 };
 
+use crate::replay::{execute_replay, ReplayRequest};
 use crate::state::{AppSettings, AppState, StreamEvent};
 
 const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
@@ -50,17 +51,25 @@ fn base_routes(state: AppState) -> Router {
         .route("/api/stream", get(stream_jsonl))
         .route("/api/ws", get(stream_ws))
         .route("/api/sessions", get(list_sessions))
+        .route("/api/sessions/export-all", post(export_all_sessions))
+        .route("/api/sessions/download-all", get(download_all_sessions))
         .route(
             "/api/sessions/{id}",
             get(get_session).patch(patch_session).delete(delete_session),
         )
         .route("/api/sessions/{id}/flows", get(list_flows))
         .route("/api/sessions/{id}/flows/{fid}", get(get_flow_detail))
+        .route("/api/sessions/{id}/flows/{fid}/replay", post(replay_flow))
+        .route(
+            "/api/sessions/{id}/flows/{fid}/export",
+            post(export_single_flow),
+        )
         .route("/api/sessions/{id}/digest", get(get_digest))
         .route("/api/sessions/{id}/findings", get(get_findings))
         .route("/api/sessions/{id}/canary", post(run_canary))
         .route("/api/sessions/{id}/export", post(export_session))
         .route("/api/sessions/{id}/download/{kind}", get(download_artifact))
+        .route("/api/replay", post(replay_custom))
         .route("/api/diff", post(run_diff))
         .layer(DefaultBodyLimit::max(MAX_API_BODY_BYTES))
         .with_state(state)
@@ -159,16 +168,28 @@ async fn health(State(st): State<AppState>) -> Json<Value> {
     let active = st.active.read().as_ref().map(|a| a.meta.clone());
     let has_tcpdump = st.resolve_tcpdump_binary().is_some();
     let has_agent = st.assets_dir.join("fritap_agent.js").exists();
+    let has_ecapture = fricap_frida::detect_ecapture_binary(&st.data_dir).is_some();
+    let has_ebpf_uprobe = fricap_frida::detect_ebpf_uprobe_support();
+    let backend_name = if st.is_mock_mode {
+        "mock-preview"
+    } else if let Some(ref b) = st.backend {
+        b.name()
+    } else {
+        "ecapture-ebpf"
+    };
     Json(json!({
         "ok": true,
         "version": env!("CARGO_PKG_VERSION"),
         "agent_abi": 3,
-        "fritap_ref": "main (ABI v3)",
-        "backend": st.backend.as_ref().map(|b| b.name()).unwrap_or("mock-preview"),
+        "fritap_ref": "eBPF / eCapture",
+        "backend": backend_name,
+        "frida_enabled": st.backend.is_some(),
         "mock_mode": st.is_mock_mode,
         "selinux": selinux,
         "has_agent": has_agent,
         "has_tcpdump": has_tcpdump,
+        "has_ecapture": has_ecapture,
+        "has_ebpf_uprobe": has_ebpf_uprobe,
         "sdk_signatures": st.attribution.sdk_count(),
         "trackers": st.attribution.tracker_count(),
         "data_dir": st.data_dir.to_string_lossy(),
@@ -206,7 +227,7 @@ async fn list_packages(State(st): State<AppState>) -> Json<Value> {
     }
 
     let pkgs = tokio::task::spawn_blocking(|| {
-        let running = scan_running_android_pids();
+        let running_by_uid = scan_running_android_pids_by_uid();
         let out = std::process::Command::new("pm")
             .args(["list", "packages", "-U"])
             .output();
@@ -219,22 +240,41 @@ async fn list_packages(State(st): State<AppState>) -> Json<Value> {
                 };
                 let mut parts = rest.split(" uid:");
                 let pkg = parts.next().unwrap_or("").trim().to_string();
-                let uid = parts
-                    .next()
-                    .and_then(|s| s.trim().parse::<u32>().ok())
-                    .unwrap_or(0);
+                let uid_str = parts.next().unwrap_or("").trim();
                 if pkg.is_empty() {
                     continue;
                 }
-                let pids = running.get(&pkg).cloned().unwrap_or_default();
-                pkgs.push(json!({
-                    "packageName": pkg,
-                    "appLabel": pkg.rsplit('.').next().unwrap_or(&pkg),
-                    "isSystem": false,
-                    "running": !pids.is_empty(),
-                    "pids": pids,
-                    "uid": uid,
-                }));
+                let mut uids: Vec<u32> = uid_str
+                    .split(',')
+                    .filter_map(|s| s.trim().parse::<u32>().ok())
+                    .collect();
+                if uids.is_empty() {
+                    uids.push(0);
+                }
+                for uid in uids {
+                    let user_id = uid / 100_000;
+                    let is_clone = user_id > 0;
+                    let pids = running_by_uid
+                        .get(&(pkg.clone(), uid))
+                        .cloned()
+                        .unwrap_or_default();
+                    let base_label = pkg.rsplit('.').next().unwrap_or(&pkg);
+                    let app_label = if is_clone {
+                        format!("{base_label} [分身 {user_id}]")
+                    } else {
+                        base_label.to_string()
+                    };
+                    pkgs.push(json!({
+                        "packageName": pkg,
+                        "appLabel": app_label,
+                        "isSystem": false,
+                        "running": !pids.is_empty(),
+                        "pids": pids,
+                        "uid": uid,
+                        "userId": user_id,
+                        "isClone": is_clone,
+                    }));
+                }
             }
         }
         pkgs
@@ -244,8 +284,9 @@ async fn list_packages(State(st): State<AppState>) -> Json<Value> {
     Json(json!({ "packages": pkgs }))
 }
 
-fn scan_running_android_pids() -> std::collections::BTreeMap<String, Vec<u32>> {
-    let mut map: std::collections::BTreeMap<String, Vec<u32>> = std::collections::BTreeMap::new();
+fn scan_running_android_pids_by_uid() -> std::collections::BTreeMap<(String, u32), Vec<u32>> {
+    let mut map: std::collections::BTreeMap<(String, u32), Vec<u32>> =
+        std::collections::BTreeMap::new();
     let Ok(rd) = fs::read_dir("/proc") else {
         return map;
     };
@@ -257,9 +298,26 @@ fn scan_running_android_pids() -> std::collections::BTreeMap<String, Vec<u32>> {
             let cmd = raw.split('\0').next().unwrap_or("").trim();
             if cmd.contains('.') && !cmd.starts_with('/') {
                 let pkg = cmd.split(':').next().unwrap_or(cmd).to_string();
-                map.entry(pkg).or_default().push(pid);
+                let uid = fs::read_to_string(e.path().join("status"))
+                    .ok()
+                    .and_then(|st| {
+                        st.lines()
+                            .find(|l| l.starts_with("Uid:"))
+                            .and_then(|l| l.split_whitespace().nth(1))
+                            .and_then(|s| s.parse::<u32>().ok())
+                    })
+                    .unwrap_or(0);
+                map.entry((pkg, uid)).or_default().push(pid);
             }
         }
+    }
+    map
+}
+
+fn scan_running_android_pids() -> std::collections::BTreeMap<String, Vec<u32>> {
+    let mut map: std::collections::BTreeMap<String, Vec<u32>> = std::collections::BTreeMap::new();
+    for ((pkg, _uid), pids) in scan_running_android_pids_by_uid() {
+        map.entry(pkg).or_default().extend(pids);
     }
     map
 }
@@ -374,6 +432,23 @@ async fn start_capture(
     State(st): State<AppState>,
     Json(opts): Json<CaptureSessionOptions>,
 ) -> impl IntoResponse {
+    let pkg = opts.target_package.trim();
+    if !is_valid_package_name(pkg) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "无效的目标应用包名格式"})),
+        );
+    }
+    if opts
+        .also_packages
+        .iter()
+        .any(|p| !p.trim().is_empty() && !is_valid_package_name(p.trim()))
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "关联包名列表中存在无效的 Android 包名"})),
+        );
+    }
     match st.start_capture(opts) {
         Ok(meta) => (StatusCode::OK, Json(json!({"ok": true, "session": meta}))),
         Err(e) => (
@@ -384,10 +459,14 @@ async fn start_capture(
 }
 
 async fn stop_capture(State(st): State<AppState>) -> impl IntoResponse {
-    match st.stop_capture() {
-        Ok(meta) => (StatusCode::OK, Json(json!({"ok": true, "session": meta}))),
-        Err(e) => (
+    match tokio::task::spawn_blocking(move || st.stop_capture()).await {
+        Ok(Ok(meta)) => (StatusCode::OK, Json(json!({"ok": true, "session": meta}))),
+        Ok(Err(e)) => (
             StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
             Json(json!({"ok": false, "error": e.to_string()})),
         ),
     }
@@ -663,6 +742,24 @@ async fn get_flow_detail(
     let curl = build_curl_command(flow);
     let req_view = flow.request.as_ref().map(|r| build_body_view(&r.body, &r.content_type));
     let resp_view = flow.response.as_ref().map(|r| build_body_view(&r.body, &r.content_type));
+    let (req_body_b64, req_body_is_binary) = flow
+        .request
+        .as_ref()
+        .map(|r| {
+            if r.body.is_empty() {
+                (None, false)
+            } else {
+                use base64::Engine;
+                let is_bin = std::str::from_utf8(&r.body).is_err();
+                let b64 = if r.body.len() <= 2 * 1024 * 1024 {
+                    Some(base64::engine::general_purpose::STANDARD.encode(&r.body))
+                } else {
+                    None
+                };
+                (b64, is_bin)
+            }
+        })
+        .unwrap_or((None, false));
 
     let raw_hex: String = flow
         .chunks
@@ -688,6 +785,8 @@ async fn get_flow_detail(
             "flow": flow,
             "summary": flow.to_summary(None),
             "request_body": req_view,
+            "request_body_base64": req_body_b64,
+            "request_body_is_binary": req_body_is_binary,
             "response_body": resp_view,
             "raw_hexdump": raw_hex,
             "curl": curl,
@@ -696,7 +795,7 @@ async fn get_flow_detail(
     )
 }
 
-fn build_body_view(body: &[u8], content_type: &str) -> Value {
+pub(crate) fn build_body_view(body: &[u8], content_type: &str) -> Value {
     if body.is_empty() {
         return json!({"kind": "empty", "size": 0, "text": ""});
     }
@@ -937,11 +1036,186 @@ async fn export_session(
     Path(id): Path<String>,
     Json(req): Json<ExportReq>,
 ) -> impl IntoResponse {
-    match st.export_session(&id, &req.format, req.include_bodies) {
-        Ok(path) => (
+    let fmt = req.format.clone();
+    let include_bodies = req.include_bodies;
+    match tokio::task::spawn_blocking(move || st.export_session(&id, &fmt, include_bodies)).await {
+        Ok(Ok(outcome)) => (
             StatusCode::OK,
-            Json(json!({"ok": true, "path": path.to_string_lossy(), "format": req.format})),
+            Json(json!({
+                "ok": true,
+                "path": outcome.path.to_string_lossy(),
+                "format": req.format,
+                "size_bytes": outcome.size_bytes,
+                "file_count": outcome.file_count,
+                "files": outcome.files,
+            })),
         ),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+    }
+}
+
+async fn export_all_sessions(State(st): State<AppState>) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || st.export_all_sessions()).await {
+        Ok(Ok(outcome)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "path": outcome.path.to_string_lossy(),
+                "size_bytes": outcome.size_bytes,
+                "file_count": outcome.file_count,
+                "files": outcome.files,
+            })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+    }
+}
+
+async fn download_all_sessions(State(st): State<AppState>) -> Response {
+    let res = tokio::task::spawn_blocking(move || st.build_all_sessions_zip()).await;
+    match res {
+        Ok(Ok((bytes, _count, _files))) => {
+            let ts = chrono::Utc::now().format("%Y%m%d-%H%M%S");
+            let fname = format!("friCap-all-sessions-{ts}.zip");
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(header::CONTENT_TYPE, "application/zip")
+                .header(
+                    header::CONTENT_DISPOSITION,
+                    format!("attachment; filename=\"{fname}\""),
+                )
+                .body(Body::from(bytes))
+                .unwrap()
+        }
+        Ok(Err(e)) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+async fn export_single_flow(
+    State(st): State<AppState>,
+    Path((id, fid)): Path<(String, String)>,
+) -> impl IntoResponse {
+    match tokio::task::spawn_blocking(move || st.export_single_flow_json(&id, &fid)).await {
+        Ok(Ok(outcome)) => (
+            StatusCode::OK,
+            Json(json!({
+                "ok": true,
+                "path": outcome.path.to_string_lossy(),
+                "size_bytes": outcome.size_bytes,
+                "file_count": outcome.file_count,
+                "files": outcome.files,
+            })),
+        ),
+        Ok(Err(e)) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+    }
+}
+
+async fn replay_custom(Json(req): Json<ReplayRequest>) -> impl IntoResponse {
+    match execute_replay(req).await {
+        Ok(resp) => (StatusCode::OK, Json(json!({"ok": true, "replay": resp}))),
+        Err(e) => (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": e.to_string()})),
+        ),
+    }
+}
+
+#[derive(Deserialize, Default)]
+struct FlowReplayOverride {
+    #[serde(default)]
+    insecure_tls: bool,
+    #[serde(default = "default_true")]
+    follow_redirects: bool,
+    #[serde(default)]
+    timeout_secs: Option<u32>,
+    #[serde(default)]
+    proxy: Option<String>,
+}
+
+async fn replay_flow(
+    State(st): State<AppState>,
+    Path((id, fid)): Path<(String, String)>,
+    body: Option<Json<FlowReplayOverride>>,
+) -> impl IntoResponse {
+    let loaded = match st.load_session(&id) {
+        Ok(l) => l,
+        Err(e) => {
+            return (
+                StatusCode::NOT_FOUND,
+                Json(json!({"ok": false, "error": e.to_string()})),
+            )
+        }
+    };
+    let found = if let Some(num_str) = fid.strip_prefix('f') {
+        num_str
+            .parse::<usize>()
+            .ok()
+            .and_then(|n| loaded.flows.get(n.saturating_sub(1)))
+            .or_else(|| loaded.flows.iter().find(|f| f.flow_id == fid))
+    } else {
+        loaded.flows.iter().find(|f| f.flow_id == fid)
+    };
+    let Some(flow) = found else {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(json!({"ok": false, "error": "flow not found"})),
+        );
+    };
+    let Some(ref req) = flow.request else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({"ok": false, "error": "该流量不是 HTTP/HTTPS 请求，无法重放"})),
+        );
+    };
+
+    let ov = body.map(|b| b.0).unwrap_or_default();
+    let (body_str, body_encoding) = if req.body.is_empty() {
+        (String::new(), None)
+    } else if let Ok(text) = std::str::from_utf8(&req.body) {
+        (text.to_string(), Some("text".to_string()))
+    } else {
+        use base64::Engine;
+        (
+            base64::engine::general_purpose::STANDARD.encode(&req.body),
+            Some("base64".to_string()),
+        )
+    };
+
+    let replay_req = ReplayRequest {
+        method: req.method.clone(),
+        url: req.url.clone(),
+        headers: req.headers.clone(),
+        body: body_str,
+        body_encoding,
+        insecure_tls: ov.insecure_tls,
+        follow_redirects: ov.follow_redirects,
+        timeout_secs: ov.timeout_secs.unwrap_or(15),
+        proxy: ov.proxy,
+        http2: req.protocol.contains('2'),
+    };
+    match execute_replay(replay_req).await {
+        Ok(resp) => (StatusCode::OK, Json(json!({"ok": true, "replay": resp}))),
         Err(e) => (
             StatusCode::BAD_REQUEST,
             Json(json!({"ok": false, "error": e.to_string()})),

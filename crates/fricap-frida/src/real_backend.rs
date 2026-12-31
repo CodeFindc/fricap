@@ -30,6 +30,15 @@ use crate::handshake::{
 
 pub struct RealFridaBackend;
 
+#[cfg(target_os = "android")]
+fn ensure_android_selinux_patched() {
+    static SELINUX_PATCHED: std::sync::Once = std::sync::Once::new();
+    SELINUX_PATCHED.call_once(|| unsafe {
+        info!("patching Android SELinux policy on demand via frida_selinux_patch_policy()");
+        frida_selinux_patch_policy();
+    });
+}
+
 impl RealFridaBackend {
     pub fn new() -> Self {
         static INIT: std::sync::Once = std::sync::Once::new();
@@ -217,6 +226,44 @@ unsafe extern "C" fn on_child_added(
     let _ = ctx.child_tx.send((pid, ident));
 }
 
+/// Best-effort unfreeze for Android ROMs (ColorOS OplusHans, MIUI/HyperOS, AOSP CachedAppFreezer)
+/// that freeze background apps seconds after switching to KernelSU WebUI.
+#[cfg(target_os = "android")]
+fn try_unfreeze_pid(pid: u32) {
+    let Ok(cgroup_text) = std::fs::read_to_string(format!("/proc/{pid}/cgroup")) else {
+        return;
+    };
+    for line in cgroup_text.lines() {
+        let mut parts = line.splitn(3, ':');
+        let (_id, ctrl, rel) = (
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+            parts.next().unwrap_or(""),
+        );
+        let trimmed = rel.trim().trim_start_matches('/');
+        if ctrl.is_empty() && !trimmed.is_empty() {
+            // cgroup v2: check pid cgroup and parent uid cgroup
+            let mut cur = std::path::PathBuf::from("/sys/fs/cgroup").join(trimmed);
+            for _ in 0..3 {
+                let freeze_file = cur.join("cgroup.freeze");
+                if let Ok(val) = std::fs::read_to_string(&freeze_file) {
+                    if val.trim() == "1" {
+                        info!(pid, path = %freeze_file.display(), "unfreezing cgroup v2 before attach");
+                        let _ = std::fs::write(&freeze_file, "0");
+                    }
+                }
+                if !cur.pop() || cur == std::path::Path::new("/sys/fs/cgroup") {
+                    break;
+                }
+            }
+        } else if ctrl == "freezer" && !trimmed.is_empty() {
+            // cgroup v1 freezer: move PID back to root freezer cgroup
+            info!(pid, group = %trimmed, "thawing cgroup v1 freezer before attach");
+            let _ = std::fs::write("/dev/freezer/cgroup.procs", format!("{pid}\n"));
+        }
+    }
+}
+
 fn take_gerror(err: *mut GError) -> anyhow::Error {
     if err.is_null() {
         return anyhow!("unknown frida error");
@@ -233,13 +280,39 @@ fn take_gerror(err: *mut GError) -> anyhow::Error {
 }
 
 struct ActiveAttachment {
-    _pid: u32,
+    pid: u32,
     session: *mut FridaSession,
     scripts: Vec<*mut FridaScript>,
 }
 
+/// Runs a blocking Frida sync call with a `GCancellable` that automatically cancels after `timeout`.
+/// Prevents `frida_script_unload_sync` / `frida_session_detach_sync` from blocking forever if the
+/// target process is frozen or deadlocked.
+unsafe fn run_with_cancellable_timeout<F>(timeout: Duration, f: F)
+where
+    F: FnOnce(*mut GCancellable),
+{
+    let cancellable = g_cancellable_new();
+    let cancel_ptr = cancellable as usize;
+    // Extra ref for the watchdog thread so it never touches freed memory.
+    g_object_ref(cancellable as gpointer);
+    let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
+    let _ = thread::Builder::new()
+        .name("fricap-cancel-wd".to_string())
+        .spawn(move || {
+            if done_rx.recv_timeout(timeout).is_err() {
+                g_cancellable_cancel(cancel_ptr as *mut GCancellable);
+            }
+            g_object_unref(cancel_ptr as gpointer);
+        });
+    f(cancellable);
+    let _ = done_tx.send(());
+    g_object_unref(cancellable as gpointer);
+}
+
 pub struct RealFridaHandle {
     ctrl: Arc<SharedControl>,
+    done_rx: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
 }
 
@@ -249,8 +322,17 @@ impl CaptureHandle for RealFridaHandle {
         if let Some(tx) = self.ctrl.stop_tx.lock().take() {
             let _ = tx.send(());
         }
+        let finished = if let Some(rx) = self.done_rx.lock().take() {
+            rx.recv_timeout(Duration::from_secs(5)).is_ok()
+        } else {
+            true
+        };
         if let Some(handle) = self.thread.lock().take() {
-            let _ = handle.join();
+            if finished {
+                let _ = handle.join();
+            } else {
+                warn!("frida teardown exceeded 5s timeout; continuing session finalization in foreground");
+            }
         }
         Ok(())
     }
@@ -275,6 +357,7 @@ impl CaptureBackend for RealFridaBackend {
     ) -> Result<Box<dyn CaptureHandle>> {
         let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let ctrl = Arc::new(SharedControl {
             stop_requested: AtomicBool::new(false),
             rpc_seq: AtomicU64::new(1),
@@ -305,11 +388,13 @@ impl CaptureBackend for RealFridaBackend {
                         error: err.to_string(),
                     });
                 }
+                let _ = done_tx.send(());
             })
             .context("failed to spawn frida worker thread")?;
 
         Ok(Box::new(RealFridaHandle {
             ctrl,
+            done_rx: Mutex::new(Some(done_rx)),
             thread: Mutex::new(Some(handle)),
         }))
     }
@@ -335,6 +420,9 @@ fn run_frida_session(
         let mut err: *mut GError = ptr::null_mut();
         let device = match &options.device_mode {
             DeviceMode::Local => {
+                #[cfg(target_os = "android")]
+                ensure_android_selinux_patched();
+
                 let d = frida_device_manager_find_device_by_type_sync(
                     manager,
                     FridaDeviceType::FRIDA_DEVICE_TYPE_LOCAL,
@@ -373,6 +461,10 @@ fn run_frida_session(
                 }
                 d
             }
+            DeviceMode::Ebpf { .. } => {
+                frida_unref(manager as gpointer);
+                return Err(anyhow!("DeviceMode::Ebpf must be dispatched to EcaptureBackend"));
+            }
         };
 
         let mut spawned_pids = Vec::new();
@@ -401,42 +493,79 @@ fn run_frida_session(
                 identifier: options.target_package.clone(),
             });
         } else if target_pids.is_empty() {
-            // Resolve running PIDs matching package name (including :subprocess suffixes)
-            let mut perr: *mut GError = ptr::null_mut();
-            let plist = frida_device_enumerate_processes_sync(
-                device,
-                ptr::null_mut(),
-                ptr::null_mut(),
-                &mut perr,
-            );
-            if !perr.is_null() || plist.is_null() {
-                frida_unref(device as gpointer);
-                frida_unref(manager as gpointer);
-                return Err(take_gerror(perr).context("failed to enumerate processes"));
-            }
-            let count = frida_process_list_size(plist);
-            for i in 0..count {
-                let proc_obj = frida_process_list_get(plist, i);
-                if proc_obj.is_null() {
-                    continue;
+            // 1. On Android/Linux local mode, `/proc/<pid>/cmdline` contains the exact package name
+            //    (whereas Frida's `frida_process_get_name()` returns the human-readable App Label).
+            #[cfg(target_os = "android")]
+            let use_proc_scan = match &options.device_mode {
+                DeviceMode::Local => true,
+                DeviceMode::Remote { address, .. } => {
+                    address.starts_with("127.0.0.1:") || address.starts_with("localhost:")
                 }
-                let pid = frida_process_get_pid(proc_obj);
-                let name_ptr = frida_process_get_name(proc_obj);
-                if !name_ptr.is_null() {
-                    let name = CStr::from_ptr(name_ptr).to_string_lossy();
-                    let matches_main = name == options.target_package
-                        || name.starts_with(&format!("{}:", options.target_package));
-                    let matches_also = options
-                        .also_packages
-                        .iter()
-                        .any(|ap| name == ap.as_str() || name.starts_with(&format!("{ap}:")));
-                    if matches_main || matches_also {
-                        target_pids.push(pid);
+                DeviceMode::Ebpf { .. } => true,
+            };
+            #[cfg(target_os = "android")]
+            if use_proc_scan {
+                if let Ok(rd) = std::fs::read_dir("/proc") {
+                    for entry in rd.flatten() {
+                        let Ok(pid) = entry.file_name().to_string_lossy().parse::<u32>() else {
+                            continue;
+                        };
+                        if let Ok(raw) = std::fs::read_to_string(entry.path().join("cmdline")) {
+                            let cmd = raw.split('\0').next().unwrap_or("").trim();
+                            if cmd.is_empty() {
+                                continue;
+                            }
+                            let matches_main = cmd == options.target_package
+                                || cmd.starts_with(&format!("{}:", options.target_package));
+                            let matches_also = options.also_packages.iter().any(|ap| {
+                                cmd == ap.as_str() || cmd.starts_with(&format!("{ap}:"))
+                            });
+                            if matches_main || matches_also {
+                                target_pids.push(pid);
+                            }
+                        }
                     }
                 }
-                frida_unref(proc_obj as gpointer);
             }
-            frida_unref(plist as gpointer);
+
+            // 2. Fallback / remote mode: resolve via Frida process enumeration
+            if target_pids.is_empty() {
+                let mut perr: *mut GError = ptr::null_mut();
+                let plist = frida_device_enumerate_processes_sync(
+                    device,
+                    ptr::null_mut(),
+                    ptr::null_mut(),
+                    &mut perr,
+                );
+                if !perr.is_null() || plist.is_null() {
+                    frida_unref(device as gpointer);
+                    frida_unref(manager as gpointer);
+                    return Err(take_gerror(perr).context("failed to enumerate processes"));
+                }
+                let count = frida_process_list_size(plist);
+                for i in 0..count {
+                    let proc_obj = frida_process_list_get(plist, i);
+                    if proc_obj.is_null() {
+                        continue;
+                    }
+                    let pid = frida_process_get_pid(proc_obj);
+                    let name_ptr = frida_process_get_name(proc_obj);
+                    if !name_ptr.is_null() {
+                        let name = CStr::from_ptr(name_ptr).to_string_lossy();
+                        let matches_main = name == options.target_package
+                            || name.starts_with(&format!("{}:", options.target_package));
+                        let matches_also = options
+                            .also_packages
+                            .iter()
+                            .any(|ap| name == ap.as_str() || name.starts_with(&format!("{ap}:")));
+                        if matches_main || matches_also {
+                            target_pids.push(pid);
+                        }
+                    }
+                    frida_unref(proc_obj as gpointer);
+                }
+                frida_unref(plist as gpointer);
+            }
         }
 
         if target_pids.is_empty() {
@@ -476,6 +605,10 @@ fn run_frida_session(
         let mut attach_error: Option<anyhow::Error> = None;
 
         for pid in target_pids {
+            #[cfg(target_os = "android")]
+            if !options.spawn {
+                try_unfreeze_pid(pid);
+            }
             let mut aerr: *mut GError = ptr::null_mut();
             let session = frida_device_attach_sync(
                 device,
@@ -588,7 +721,7 @@ fn run_frida_session(
                 name: options.target_package.clone(),
             });
             attachments.push(ActiveAttachment {
-                _pid: pid,
+                pid,
                 session,
                 scripts,
             });
@@ -676,7 +809,7 @@ fn run_frida_session(
                                     name: child_ident.clone(),
                                 });
                                 attachments.push(ActiveAttachment {
-                                    _pid: child_pid,
+                                    pid: child_pid,
                                     session: csession,
                                     scripts: vec![sc],
                                 });
@@ -731,42 +864,62 @@ fn run_frida_session(
             g_signal_handler_disconnect(device as gpointer, child_handler_id);
         }
 
-        // Graceful teardown: call `gracefulDetach` RPC first, wait briefly, then unload & detach.
+        // Graceful teardown: unfreeze any ColorOS/ROM-frozen targets first, call `gracefulDetach`
+        // RPC with bounded wait, then unload & detach using cancellable timeouts so stop never hangs.
         for att in attachments {
+            #[cfg(target_os = "android")]
+            try_unfreeze_pid(att.pid);
+
             let detached = frida_session_is_detached(att.session) != 0;
             for sc in att.scripts {
                 if !detached {
+                    #[cfg(target_os = "android")]
+                    try_unfreeze_pid(att.pid);
+
                     let rpc_id = ctrl.rpc_seq.fetch_add(1, Ordering::Relaxed);
                     let (wtx, wrx) = std::sync::mpsc::channel();
                     ctrl.rpc_waiters.lock().insert(rpc_id, wtx);
                     if let Ok(rpc_c) = CString::new(build_graceful_detach_rpc(rpc_id)) {
                         frida_script_post(sc, rpc_c.as_ptr(), ptr::null_mut());
-                        let _ = wrx.recv_timeout(Duration::from_secs(4));
+                        let _ = wrx.recv_timeout(Duration::from_secs(2));
                     }
                     ctrl.rpc_waiters.lock().remove(&rpc_id);
-                    let mut uerr: *mut GError = ptr::null_mut();
-                    frida_script_unload_sync(sc, ptr::null_mut(), &mut uerr);
-                    if !uerr.is_null() {
-                        let _ = take_gerror(uerr);
-                    }
+
+                    #[cfg(target_os = "android")]
+                    try_unfreeze_pid(att.pid);
+
+                    run_with_cancellable_timeout(Duration::from_millis(2000), |cancellable| {
+                        let mut uerr: *mut GError = ptr::null_mut();
+                        frida_script_unload_sync(sc, cancellable, &mut uerr);
+                        if !uerr.is_null() {
+                            debug!(pid = att.pid, error = %take_gerror(uerr), "script unload warning");
+                        }
+                    });
                 }
                 frida_unref(sc as gpointer);
             }
             if !detached {
-                let mut derr: *mut GError = ptr::null_mut();
-                frida_session_detach_sync(att.session, ptr::null_mut(), &mut derr);
-                if !derr.is_null() {
-                    let _ = take_gerror(derr);
-                }
+                #[cfg(target_os = "android")]
+                try_unfreeze_pid(att.pid);
+
+                run_with_cancellable_timeout(Duration::from_millis(2000), |cancellable| {
+                    let mut derr: *mut GError = ptr::null_mut();
+                    frida_session_detach_sync(att.session, cancellable, &mut derr);
+                    if !derr.is_null() {
+                        debug!(pid = att.pid, error = %take_gerror(derr), "session detach warning");
+                    }
+                });
             }
             frida_unref(att.session as gpointer);
         }
 
-        let mut cerr: *mut GError = ptr::null_mut();
-        frida_device_manager_close_sync(manager, ptr::null_mut(), &mut cerr);
-        if !cerr.is_null() {
-            let _ = take_gerror(cerr);
-        }
+        run_with_cancellable_timeout(Duration::from_millis(1500), |cancellable| {
+            let mut cerr: *mut GError = ptr::null_mut();
+            frida_device_manager_close_sync(manager, cancellable, &mut cerr);
+            if !cerr.is_null() {
+                debug!(error = %take_gerror(cerr), "device manager close warning");
+            }
+        });
         frida_unref(device as gpointer);
         frida_unref(manager as gpointer);
 

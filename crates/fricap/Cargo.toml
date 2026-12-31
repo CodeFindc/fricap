@@ -30,6 +30,7 @@ base64.workspace = true
 hex.workspace = true
 parking_lot.workspace = true
 libc.workspace = true
+tempfile.workspace = true
 fricap-frida.workspace = true
 fricap-proto.workspace = true
 fricap-format.workspace = true

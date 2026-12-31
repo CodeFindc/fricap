@@ -9,7 +9,7 @@ build = "build.rs"
 default = []
 # Enable static linking against official frida-core-devkit (libfrida-core.a).
 # Automatically activated by `fricap` when building for Android targets with `--features frida-devkit`.
-frida-devkit = []
+frida-devkit = ["dep:libc"]
 
 [dependencies]
-libc.workspace = true
+libc = { workspace = true, optional = true }

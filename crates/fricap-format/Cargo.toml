@@ -6,10 +6,12 @@ license.workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 crc32fast.workspace = true
+flate2.workspace = true
 chrono.workspace = true
 hex.workspace = true
 fricap-proto.workspace = true

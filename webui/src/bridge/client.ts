@@ -27,7 +27,6 @@ declare global {
 
 const CTL_BIN = '/data/adb/modules/fricap/bin/fricap ctl';
 const SOCK_PATH = '/data/adb/fricap/run/fricapd.sock';
-const STREAM_PID_FILE = '/data/adb/fricap/run/webui_stream.pid';
 
 let cbCounter = 0;
 
@@ -135,14 +134,36 @@ export async function apiRequest<T = unknown>(
 }
 
 export async function listInstalledPackages(): Promise<
-  Array<{ packageName: string; appLabel: string; isSystem: boolean; running: boolean; pids: number[]; uid: number }>
+  Array<{
+    packageName: string;
+    appLabel: string;
+    isSystem: boolean;
+    running: boolean;
+    pids: number[];
+    uid: number;
+    userId?: number;
+    isClone?: boolean;
+  }>
 > {
+  type RawPkg = {
+    packageName: string;
+    appLabel: string;
+    isSystem: boolean;
+    running: boolean;
+    pids: number[];
+    uid: number;
+    userId?: number;
+    isClone?: boolean;
+  };
+
   if (isKernelSU() && window.ksu?.listPackages && window.ksu?.getPackagesInfo) {
     try {
       const rawUser = window.ksu.listPackages('user');
       const userPkgs = JSON.parse(rawUser || '[]') as string[];
-      const rawAll = window.ksu.listPackages('system');
-      const sysPkgs = JSON.parse(rawAll || '[]') as string[];
+      const rawSys = window.ksu.listPackages('system');
+      const sysPkgs = JSON.parse(rawSys || '[]') as string[];
+      const userPkgSet = new Set(userPkgs);
+      const sysPkgSet = new Set(sysPkgs);
       const merged = [...new Set([...userPkgs, ...sysPkgs.slice(0, 60)])];
       const infoRaw = window.ksu.getPackagesInfo(JSON.stringify(merged));
       const infos = JSON.parse(infoRaw || '[]') as Array<{
@@ -152,37 +173,86 @@ export async function listInstalledPackages(): Promise<
         uid?: number;
         error?: string;
       }>;
-      let runningMap: Record<string, number[]> = {};
+      const ksuMeta: Record<string, { appLabel: string; isSystem: boolean; uid: number }> = {};
+      for (const i of infos) {
+        if (!i.error) {
+          ksuMeta[i.packageName] = {
+            appLabel: i.appLabel || i.packageName.split('.').pop() || i.packageName,
+            isSystem: Boolean(i.isSystem),
+            uid: i.uid || 0,
+          };
+        }
+      }
+
       try {
-        const daemonPkgs = await apiRequest<{ packages: Array<{ packageName: string; pids: number[] }> }>(
-          'GET',
-          '/api/packages',
-        );
-        for (const p of daemonPkgs.packages || []) {
-          if (p.pids?.length) runningMap[p.packageName] = p.pids;
+        const daemonData = await apiRequest<{ packages: RawPkg[] }>('GET', '/api/packages');
+        const daemonPkgs = daemonData.packages || [];
+        if (daemonPkgs.length > 0) {
+          const enriched: RawPkg[] = [];
+          for (const p of daemonPkgs) {
+            const meta = ksuMeta[p.packageName];
+            const userId = p.userId ?? (p.uid ? Math.floor(p.uid / 100000) : 0);
+            const isClone = Boolean(p.isClone ?? userId > 0);
+            const isSystem = meta
+              ? meta.isSystem
+              : sysPkgSet.has(p.packageName) || Boolean(p.isSystem);
+            // Skip unlisted system packages (including system-service clones in user 999)
+            if (!meta && !userPkgSet.has(p.packageName) && isSystem) {
+              continue;
+            }
+            const baseLabel =
+              meta?.appLabel || p.packageName.split('.').pop() || p.packageName;
+            enriched.push({
+              packageName: p.packageName,
+              appLabel: isClone ? `${baseLabel} [分身 ${userId}]` : baseLabel,
+              isSystem,
+              running: Boolean(p.running || p.pids?.length),
+              pids: p.pids || [],
+              uid: p.uid || meta?.uid || 0,
+              userId,
+              isClone,
+            });
+          }
+          if (enriched.length > 0) {
+            return enriched.sort(
+              (a, b) =>
+                Number(b.running) - Number(a.running) ||
+                Number(a.isSystem) - Number(b.isSystem) ||
+                a.packageName.localeCompare(b.packageName) ||
+                (a.userId || 0) - (b.userId || 0),
+            );
+          }
         }
       } catch {
-        /* ignore */
+        /* fall back to KernelSU-only list below */
       }
+
       return infos
         .filter((i) => !i.error)
         .map((i) => ({
           packageName: i.packageName,
           appLabel: i.appLabel || i.packageName.split('.').pop() || i.packageName,
           isSystem: Boolean(i.isSystem),
-          running: Boolean(runningMap[i.packageName]?.length),
-          pids: runningMap[i.packageName] || [],
+          running: false,
+          pids: [],
           uid: i.uid || 0,
+          userId: 0,
+          isClone: false,
         }))
-        .sort((a, b) => Number(b.running) - Number(a.running) || Number(a.isSystem) - Number(b.isSystem));
+        .sort((a, b) => Number(a.isSystem) - Number(b.isSystem));
     } catch {
       /* fall through to daemon list */
     }
   }
-  const data = await apiRequest<{
-    packages: Array<{ packageName: string; appLabel: string; isSystem: boolean; running: boolean; pids: number[]; uid: number }>;
-  }>('GET', '/api/packages');
-  return data.packages || [];
+  const data = await apiRequest<{ packages: RawPkg[] }>('GET', '/api/packages');
+  return (data.packages || []).map((p) => {
+    const userId = p.userId ?? (p.uid ? Math.floor(p.uid / 100000) : 0);
+    return {
+      ...p,
+      userId,
+      isClone: Boolean(p.isClone ?? userId > 0),
+    };
+  });
 }
 
 export function getAppIconUrl(packageName: string): string | null {
@@ -201,9 +271,7 @@ let streamTeardown: (() => void) | null = null;
 function stopKsuStreamProcess(): void {
   if (!isKernelSU()) return;
   void ksuExec(
-    `if [ -f ${STREAM_PID_FILE} ]; then P="$(cat ${STREAM_PID_FILE} 2>/dev/null)"; ` +
-      `if [ -n "$P" ] && [ -r "/proc/$P/cmdline" ] && tr '\\0' ' ' < "/proc/$P/cmdline" 2>/dev/null | grep -q "fricap"; then ` +
-      `kill -TERM "$P" 2>/dev/null || true; fi; rm -f ${STREAM_PID_FILE}; fi`,
+    `pkill -f '/data/adb/modules/fricap/bin/fricap ctl --socket ${SOCK_PATH} stream' 2>/dev/null || true`,
   );
 }
 
@@ -242,20 +310,25 @@ function ensureStreamStarted(): void {
         },
       },
       stderr: { emit: () => {} },
-      emit: () => {},
+      emit: (evName: string) => {
+        if (evName === 'exit' || evName === 'error') {
+          delete window[cbName];
+          streamActive = false;
+        }
+      },
     };
     window[cbName] = obj;
-    // Replace any previous stale stream child and record PID so cleanup can terminate it cleanly
-    const wrapperScript =
-      `if [ -f ${STREAM_PID_FILE} ]; then OLD="$(cat ${STREAM_PID_FILE} 2>/dev/null)"; ` +
-      `if [ -n "$OLD" ] && [ -r "/proc/$OLD/cmdline" ] && tr '\\0' ' ' < "/proc/$OLD/cmdline" 2>/dev/null | grep -q "fricap"; then ` +
-      `kill -TERM "$OLD" 2>/dev/null || true; fi; fi; ` +
-      `echo $$ > ${STREAM_PID_FILE}; ` +
-      `exec /data/adb/modules/fricap/bin/fricap ctl --socket ${SOCK_PATH} stream`;
     try {
-      window.ksu.spawn('/system/bin/sh', JSON.stringify(['-c', wrapperScript]), '{}', cbName);
+      window.ksu.spawn(
+        '/data/adb/modules/fricap/bin/fricap',
+        JSON.stringify(['ctl', '--socket', SOCK_PATH, 'stream']),
+        '{}',
+        cbName,
+      );
     } catch {
-      /* ignore */
+      delete window[cbName];
+      streamActive = false;
+      return;
     }
     const onUnload = () => stopKsuStreamProcess();
     window.addEventListener('pagehide', onUnload);

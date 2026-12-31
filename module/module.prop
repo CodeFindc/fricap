@@ -1,6 +1,6 @@
 id=fricap
-name=friCap (friTap Mobile)
+name=friCap (eBPF Mobile)
 version=v0.1.0
 versionCode=100
-author=friCap contributors (powered by fkie-cad/friTap)
-description=基于 Rust + fkie-cad/friTap 的 KernelSU 移动端抓包与流量分析模块，免 frida-server 端口直连、零开放 TCP 端口 WebUI、支持 HTTP/1/2/3、WS、gRPC/Protobuf 解码、凭据/PII/SDK 归因与自解密 PCAPNG/.tap 导出。
+author=friCap contributors (powered by Rust + gojue/eCapture)
+description=纯 Rust + eBPF (eCapture) 无侵入移动端 TLS 抓包与流量分析模块：零 Frida、零 ptrace、零 SELinux 策略修改、零开放 TCP 端口，支持 HTTP/1/2、WS、gRPC/Protobuf 解码、凭据/PII/SDK 归因与自解密 PCAPNG/.tap 导出。

@@ -431,6 +431,7 @@ dependencies = [
  "parking_lot",
  "serde",
  "serde_json",
+ "tempfile",
  "tokio",
  "tokio-stream",
  "tower-http",
@@ -465,9 +466,11 @@ name = "fricap-format"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "chrono",
  "crc32fast",
+ "flate2",
  "fricap-proto",
  "hex",
  "serde",
@@ -480,8 +483,10 @@ name = "fricap-frida"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64",
  "bytes",
  "frida-devkit-sys",
+ "hex",
  "libc",
  "parking_lot",
  "serde",

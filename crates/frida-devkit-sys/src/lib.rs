@@ -198,10 +198,16 @@ pub mod ffi {
         pub fn g_main_context_default() -> *mut GMainContext;
         #[link_name = "_frida_g_main_context_wakeup"]
         pub fn g_main_context_wakeup(context: *mut GMainContext);
+        #[link_name = "_frida_g_cancellable_new"]
+        pub fn g_cancellable_new() -> *mut GCancellable;
+        #[link_name = "_frida_g_cancellable_cancel"]
+        pub fn g_cancellable_cancel(cancellable: *mut GCancellable);
 
         // Frida lifecycle
         pub fn frida_init();
         pub fn frida_deinit();
+        #[cfg(target_os = "android")]
+        pub fn frida_selinux_patch_policy();
         pub fn frida_unref(obj: gpointer);
         pub fn frida_version_string() -> *const c_char;
 

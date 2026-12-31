@@ -1,8 +1,10 @@
+pub mod bundle;
 pub mod har;
 pub mod markdown;
 pub mod pcapng;
 pub mod tap;
 
+pub use bundle::{export_curl_script, flow_to_full_json, SimpleZipWriter};
 pub use har::export_har;
 pub use markdown::export_markdown;
 pub use pcapng::{

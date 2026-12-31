@@ -12,11 +12,28 @@ pub enum DeviceMode {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         token: Option<String>,
     },
+    /// Zero-injection kernel eBPF uprobe capture powered by `gojue/ecapture`
+    /// (no ptrace, no Frida agent/memfd, immune to anti-Frida packers).
+    Ebpf {
+        /// Optional network interface override (e.g. `tun0`, `wlan0`); auto-detected if omitted.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        interface: Option<String>,
+        /// `"pcapng"` (5-tuple + keylog + decrypted TLS stream) or `"hook"` (direct SSL_read/write).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        text_source: Option<String>,
+        /// Optional libssl.so path override; defaults to `/apex/com.android.conscrypt/lib64/libssl.so`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        libssl: Option<String>,
+    },
 }
 
 impl Default for DeviceMode {
     fn default() -> Self {
-        Self::Local
+        Self::Ebpf {
+            interface: None,
+            text_source: Some("pcapng".to_string()),
+            libssl: None,
+        }
     }
 }
 
@@ -268,6 +285,9 @@ impl AgentConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CaptureSessionOptions {
     pub target_package: String,
+    /// Optional explicit Android UID (supports multi-user / Dual-App clones like `99910405`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_uid: Option<u32>,
     #[serde(default)]
     pub target_pids: Vec<u32>,
     #[serde(default)]
@@ -304,6 +324,7 @@ impl Default for CaptureSessionOptions {
     fn default() -> Self {
         Self {
             target_package: String::new(),
+            target_uid: None,
             target_pids: Vec::new(),
             also_packages: Vec::new(),
             spawn: true,

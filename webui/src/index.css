@@ -11,12 +11,17 @@
 html,
 body,
 #root {
-  height: 100%;
+  min-height: 100%;
   margin: 0;
   padding: 0;
-  background-color: #090d16;
-  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', Roboto, 'Noto Sans SC', sans-serif;
+  background-color: #070b14;
+  background-image:
+    radial-gradient(600px circle at 12% -5%, rgba(56, 189, 248, 0.11), transparent 60%),
+    radial-gradient(500px circle at 92% 6%, rgba(16, 185, 129, 0.09), transparent 55%);
+  background-attachment: fixed;
+  font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Segoe UI', Roboto, 'Noto Sans SC', sans-serif;
   -webkit-tap-highlight-color: transparent;
+  font-feature-settings: 'cv02', 'cv03', 'cv04', 'cv11';
 }
 
 .safe-top {
@@ -28,15 +33,31 @@ body,
 }
 
 .card {
-  @apply bg-surface border border-border rounded-2xl;
+  @apply bg-surface border border-white/[0.09] rounded-2xl shadow-card;
+}
+
+.card-subtle {
+  @apply bg-canvas/75 border border-white/[0.06] rounded-xl;
 }
 
 .btn-primary {
-  @apply bg-sky-500 hover:bg-sky-400 active:scale-[0.98] text-slate-950 font-semibold rounded-xl transition-all disabled:opacity-50 disabled:pointer-events-none;
+  @apply bg-gradient-to-r from-sky-400 to-cyan-400 hover:from-sky-300 hover:to-cyan-300 active:scale-[0.98] text-slate-950 font-semibold rounded-xl shadow-glowSky transition-all disabled:opacity-45 disabled:pointer-events-none;
+}
+
+.btn-emerald {
+  @apply bg-gradient-to-r from-emerald-400 to-teal-400 hover:from-emerald-300 hover:to-teal-300 active:scale-[0.98] text-slate-950 font-semibold rounded-xl shadow-glowMint transition-all disabled:opacity-45 disabled:pointer-events-none;
 }
 
 .btn-ghost {
-  @apply bg-elevated hover:bg-slate-700/70 active:scale-[0.98] text-slate-200 border border-border rounded-xl transition-all;
+  @apply bg-elevated/90 hover:bg-slate-700/70 active:scale-[0.98] text-slate-200 border border-white/[0.08] rounded-xl transition-all disabled:opacity-45 disabled:pointer-events-none;
+}
+
+.input-field {
+  @apply bg-canvas/85 border border-white/[0.09] rounded-xl text-slate-100 placeholder:text-slate-500 focus:outline-none focus:border-sky-400/70 focus:ring-2 focus:ring-sky-400/15 transition;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
 }
 
 .no-scrollbar::-webkit-scrollbar {
@@ -49,5 +70,88 @@ body,
 
 pre,
 code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-family: ui-monospace, SFMono-Regular, 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+}
+
+@keyframes sheetUp {
+  from {
+    opacity: 0;
+    transform: translateY(22px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+@keyframes fadeIn {
+  from {
+    opacity: 0;
+    transform: translateY(6px);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+.animate-sheet-up {
+  animation: sheetUp 0.22s cubic-bezier(0.16, 1, 0.3, 1) forwards;
+}
+
+.animate-fade-in {
+  animation: fadeIn 0.2s cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+html { scroll-padding-block: calc(84px + var(--safe-top)) calc(92px + var(--safe-bottom)); }
+main { padding-bottom: calc(7rem + var(--safe-bottom)); overflow-wrap: anywhere; }
+main .text-\[10px\], main .text-\[11px\], header .text-\[10px\], nav .text-\[10px\] { font-size: .75rem; }
+main .text-slate-500, nav .text-slate-500 { color: #98a9c1; }
+main :is(h2,h3).text-sm { font-size: 1rem; line-height: 1.5; }
+main :is(.btn-primary,.btn-emerald) { min-height: 44px; }
+main .btn-ghost { min-height: 36px; }
+button:focus-visible, a:focus-visible { outline: 2px solid #7dd3fc; outline-offset: 2px; }
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation: none !important; transition: none !important; }
+}
+
+.session-formats[open] { width: 100%; }
+.flow-row > button > div:first-child { flex-wrap: wrap; }
+.flow-row > button > div:first-child > div:first-child { flex-wrap: wrap; }
+.workspace main .card { min-width: 0; }
+@media (min-width: 960px) {
+  .workspace {
+    --rail: 104px;
+    max-width: 1280px;
+    padding-left: var(--rail);
+  }
+  .workspace > header { padding: 18px 24px; }
+  .workspace > main { padding: 24px 24px 56px; }
+  .workspace:is([data-page="capture"],[data-page="settings"]) > main {
+    width: 100%;
+    max-width: 780px;
+    margin-inline: auto;
+  }
+  .workspace > nav {
+    inset: 20px auto auto max(0px, calc(50vw - 640px));
+    width: var(--rail);
+  }
+  .workspace > nav > div { grid-template-columns: 1fr; gap: 6px; max-height: calc(100dvh - 40px); overflow-y: auto; }
+  .workspace > nav button { min-height: 66px; gap: 5px; }
+  .flow-list .flow-row {
+    display: grid;
+    grid-template-columns: minmax(0,1fr) 180px;
+    gap: 16px;
+    align-items: center;
+  }
+  .flow-row > button {
+    display: grid;
+    grid-template-columns: 230px minmax(0,1fr);
+    align-items: center;
+    column-gap: 16px;
+  }
+  .flow-row > button > div:first-child { grid-row: span 2; }
+  .flow-row > button > div:nth-child(2) { margin-top: 0; }
+  .flow-row > div:last-child { flex-direction: column; align-items: end; gap: 4px; margin: 0; }
+  .flow-row > div:last-child > span { max-width: 100%; }
 }
