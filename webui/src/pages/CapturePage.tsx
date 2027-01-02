@@ -138,6 +138,14 @@ export const CapturePage: React.FC<Props> = ({
   const [overrideIface, setOverrideIface] = useState('');
   const [overrideLibssl, setOverrideLibssl] = useState('');
   const [agent, setAgent] = useState<AgentConfig>({ ...DEFAULT_AGENT_CONFIG });
+  const [quicFallbackTcp, setQuicFallbackTcp] = useState<boolean>(() => {
+    try {
+      const v = localStorage.getItem('fricap.quicFallbackTcp');
+      return v === null ? true : v === '1';
+    } catch {
+      return true;
+    }
+  });
   const [showAdvanced, setShowAdvanced] = useState(false);
   const [phaseLabel, setPhaseLabel] = useState('');
   const [probe, setProbe] = useState<ProbeReport | null>(null);
@@ -244,6 +252,7 @@ export const CapturePage: React.FC<Props> = ({
         enable_tcpdump: enableTcpdump,
         filter_infrastructure: true,
         duration_secs: durationSecs,
+        quic_fallback_tcp: isPureEbpf ? quicFallbackTcp : false,
         note: sessionNote.trim(),
       });
     } catch (e) {
@@ -677,6 +686,18 @@ export const CapturePage: React.FC<Props> = ({
             {/* Pure eBPF real controls */}
             {isPureEbpf ? (
               <div className="space-y-2.5">
+                <Toggle
+                  label="QUIC 自动回退 TCP（仅对该 App 临时屏蔽 UDP 443，大幅提升小程序/抖音/Flutter 抓包率）"
+                  checked={quicFallbackTcp}
+                  onChange={(v) => {
+                    setQuicFallbackTcp(v);
+                    try {
+                      localStorage.setItem('fricap.quicFallbackTcp', v ? '1' : '0');
+                    } catch {
+                      /* ignore */
+                    }
+                  }}
+                />
                 <Toggle
                   label="同步录制 tcpdump 原始网卡包（生成完整 PCAPNG）"
                   checked={enableTcpdump}

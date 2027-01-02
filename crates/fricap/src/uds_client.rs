@@ -68,11 +68,36 @@ pub async fn uds_stream_lines(sock_path: &str, path: &str) -> Result<()> {
         .body(Empty::<Bytes>::new())?;
     let mut resp = sender.send_request(req).await?;
     let mut stdout = tokio::io::stdout();
-    while let Some(frame) = resp.frame().await {
-        let frame = frame?;
-        if let Some(chunk) = frame.data_ref() {
-            stdout.write_all(chunk).await?;
-            stdout.flush().await?;
+    // Periodically check whether parent WebView process died (reparented to PID 1) or stdout broke
+    // so `fricap ctl stream` never lingers as an orphan after KernelSU WebUI closes.
+    #[cfg(unix)]
+    let initial_ppid = unsafe { libc::getppid() };
+    let mut watchdog = tokio::time::interval(std::time::Duration::from_secs(5));
+    watchdog.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        tokio::select! {
+            maybe_frame = resp.frame() => {
+                match maybe_frame {
+                    Some(Ok(frame)) => {
+                        if let Some(chunk) = frame.data_ref() {
+                            if stdout.write_all(chunk).await.is_err() || stdout.flush().await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Some(Err(_)) | None => break,
+                }
+            }
+            _ = watchdog.tick() => {
+                #[cfg(unix)]
+                {
+                    let cur_ppid = unsafe { libc::getppid() };
+                    if cur_ppid == 1 && cur_ppid != initial_ppid {
+                        break;
+                    }
+                }
+            }
         }
     }
     Ok(())

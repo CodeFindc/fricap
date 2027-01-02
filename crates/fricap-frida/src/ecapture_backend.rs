@@ -24,7 +24,9 @@ use tracing::{debug, info, warn};
 
 use crate::backend::{AgentEventWrapper, CaptureBackend, CaptureHandle, SessionRuntimeEvent};
 use crate::config::{CaptureSessionOptions, DeviceMode};
+use crate::elf_scanner::discover_package_tls_libraries;
 use crate::events::{AddrField, AgentEvent, DatalogEvent};
+use crate::uprobe_tls::UprobeTlsSidecar;
 
 /// Locate the `ecapture` binary on Android/Linux.
 pub fn detect_ecapture_binary(data_dir: &Path) -> Option<PathBuf> {
@@ -221,47 +223,152 @@ impl EcaptureBackend {
     }
 }
 
+struct QuicFallbackGuard {
+    uid: u32,
+}
+
+impl QuicFallbackGuard {
+    fn install(uid: u32) -> Self {
+        let uid_str = uid.to_string();
+        for bin in ["/system/bin/iptables", "/system/bin/ip6tables"] {
+            if !Path::new(bin).exists() {
+                continue;
+            }
+            // Remove any stale duplicate first, then insert scoped per-UID UDP 443 REJECT
+            let _ = Command::new(bin)
+                .args([
+                    "-D", "OUTPUT", "-m", "owner", "--uid-owner", &uid_str, "-p", "udp",
+                    "--dport", "443", "-m", "comment", "--comment", "fcap_q", "-j", "REJECT",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let _ = Command::new(bin)
+                .args([
+                    "-I", "OUTPUT", "-m", "owner", "--uid-owner", &uid_str, "-p", "udp",
+                    "--dport", "443", "-m", "comment", "--comment", "fcap_q", "-j", "REJECT",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        info!(uid, "enabled temporary per-UID QUIC->TCP fallback (UDP 443 REJECT)");
+        Self { uid }
+    }
+
+    fn remove(self) {
+        let uid_str = self.uid.to_string();
+        for bin in ["/system/bin/iptables", "/system/bin/ip6tables"] {
+            if !Path::new(bin).exists() {
+                continue;
+            }
+            let _ = Command::new(bin)
+                .args([
+                    "-D", "OUTPUT", "-m", "owner", "--uid-owner", &uid_str, "-p", "udp",
+                    "--dport", "443", "-m", "comment", "--comment", "fcap_q", "-j", "REJECT",
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+        }
+        info!(uid = self.uid, "removed temporary per-UID QUIC->TCP fallback rule");
+    }
+}
+
+/// Cleans up any leftover `fcap_q` UDP 443 iptables rule on daemon startup after an abrupt power loss.
+pub fn cleanup_stale_quic_fallback_rules() {
+    for bin in ["/system/bin/iptables", "/system/bin/ip6tables"] {
+        if !Path::new(bin).exists() {
+            continue;
+        }
+        if let Ok(out) = Command::new(bin).args(["-S", "OUTPUT"]).output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("fcap_q") && line.starts_with("-A OUTPUT ") {
+                    let args: Vec<&str> = line
+                        .strip_prefix("-A ")
+                        .unwrap_or("")
+                        .split_whitespace()
+                        .map(|s| s.trim_matches('"'))
+                        .collect();
+                    if !args.is_empty() {
+                        let mut del = vec!["-D"];
+                        del.extend(args);
+                        let _ = Command::new(bin)
+                            .args(&del)
+                            .stdout(Stdio::null())
+                            .stderr(Stdio::null())
+                            .status();
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct EcaptureShared {
     stop_requested: AtomicBool,
     child: Mutex<Option<Child>>,
+    extra_children: Mutex<Vec<Child>>,
     attached_pids: Mutex<Vec<u32>>,
 }
 
 pub struct EcaptureHandle {
     shared: Arc<EcaptureShared>,
     thread: Mutex<Option<thread::JoinHandle<()>>>,
+    extra_threads: Mutex<Vec<thread::JoinHandle<()>>>,
+    uprobe_sidecar: Mutex<Option<UprobeTlsSidecar>>,
+    quic_guard: Mutex<Option<QuicFallbackGuard>>,
+}
+
+fn terminate_ecapture_child(mut child: Child) {
+    #[cfg(unix)]
+    unsafe {
+        libc::kill(child.id() as i32, libc::SIGINT);
+    }
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                info!(?status, "ecapture exited cleanly after SIGINT");
+                break;
+            }
+            Ok(None) if Instant::now() < deadline => {
+                thread::sleep(Duration::from_millis(60));
+            }
+            _ => {
+                warn!("ecapture did not exit within 5s after SIGINT; forcing SIGKILL");
+                let _ = child.kill();
+                let _ = child.wait();
+                break;
+            }
+        }
+    }
 }
 
 impl CaptureHandle for EcaptureHandle {
     fn stop(&self) -> Result<()> {
         self.shared.stop_requested.store(true, Ordering::SeqCst);
-        if let Some(mut child) = self.shared.child.lock().take() {
-            #[cfg(unix)]
-            unsafe {
-                libc::kill(child.id() as i32, libc::SIGINT);
-            }
-            // Give eCapture up to 5s to cleanly detach TC eBPF filters & uprobes before SIGKILL.
-            let deadline = Instant::now() + Duration::from_secs(5);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(status)) => {
-                        info!(?status, "ecapture exited cleanly after SIGINT");
-                        break;
-                    }
-                    Ok(None) if Instant::now() < deadline => {
-                        thread::sleep(Duration::from_millis(60));
-                    }
-                    _ => {
-                        warn!("ecapture did not exit within 5s after SIGINT; forcing SIGKILL");
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        break;
-                    }
-                }
-            }
+        if let Some(qg) = self.quic_guard.lock().take() {
+            qg.remove();
+        }
+        if let Some(sidecar) = self.uprobe_sidecar.lock().take() {
+            sidecar.stop();
+        }
+        if let Some(child) = self.shared.child.lock().take() {
+            terminate_ecapture_child(child);
+        }
+        let extras: Vec<Child> = std::mem::take(&mut *self.shared.extra_children.lock());
+        for c in extras {
+            terminate_ecapture_child(c);
         }
         if let Some(handle) = self.thread.lock().take() {
             let _ = handle.join();
+        }
+        let extra_handles: Vec<thread::JoinHandle<()>> =
+            std::mem::take(&mut *self.extra_threads.lock());
+        for h in extra_handles {
+            let _ = h.join();
         }
         Ok(())
     }
@@ -313,7 +420,7 @@ impl CaptureBackend for EcaptureBackend {
         };
 
         let libssl_path = match cfg_libssl {
-            Some(p) => validate_safe_libssl_path(&p)?,
+            Some(ref p) => validate_safe_libssl_path(p)?,
             None => detect_default_libssl(),
         };
 
@@ -418,11 +525,135 @@ impl CaptureBackend for EcaptureBackend {
             },
         )));
 
+        let quic_guard = if options.quic_fallback_tcp {
+            let g = QuicFallbackGuard::install(uid);
+            let _ = tx.send(SessionRuntimeEvent::Agent(AgentEventWrapper(
+                AgentEvent::Console {
+                    level: "info".into(),
+                    text: format!(
+                        "已对 UID={uid} 临时启用 QUIC 回退 TCP（屏蔽 UDP 443，停止抓包自动恢复）"
+                    ),
+                },
+            )));
+            Some(g)
+        } else {
+            None
+        };
+
         let shared = Arc::new(EcaptureShared {
             stop_requested: AtomicBool::new(false),
             child: Mutex::new(Some(child)),
+            extra_children: Mutex::new(Vec::new()),
             attached_pids: Mutex::new(Vec::new()),
         });
+
+        // Auto-discover app-bundled TLS libraries when user did not manually pin a single `--libssl`:
+        // 1) Bundled OpenSSL shared libs (e.g. WeChat's `libssl.so` OpenSSL 1.1.1l) -> parallel `ecapture` hook sidecar
+        // 2) Stripped static BoringSSL libs (WeChat Mini Program `libcronet*.so`, `libxwebcore.so`, `libflutter.so`)
+        //    -> isolated tracefs `uprobe_events` keylog extractor + pure-Rust live AF_PACKET TLS 1.2/1.3 decryptor!
+        let mut extra_threads = Vec::new();
+        let mut uprobe_sidecar = None;
+        if cfg_libssl.is_none() {
+            let (bundled_openssl, boringssl_probes) =
+                discover_package_tls_libraries(&options.target_package, uid);
+
+            for (idx, (ossl_path, ossl_ver)) in bundled_openssl.into_iter().take(2).enumerate() {
+                let extra_jsonl = run_dir.join(format!("ecap_{stamp}_x{idx}.jsonl"));
+                let _ = fs::remove_file(&extra_jsonl);
+                if File::create(&extra_jsonl).is_err() {
+                    continue;
+                }
+                set_private_file_perms(&extra_jsonl);
+
+                let mut ecmd = Command::new(&bin);
+                ecmd.arg("tls")
+                    .arg("-m")
+                    .arg("text")
+                    .arg("--text-source")
+                    .arg("hook")
+                    .arg("-u")
+                    .arg(uid.to_string())
+                    .arg("--libssl")
+                    .arg(&ossl_path)
+                    .arg("--output")
+                    .arg(&extra_jsonl)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if !ossl_ver.is_empty() {
+                    ecmd.arg("--ssl_version").arg(&ossl_ver);
+                }
+
+                match ecmd.spawn() {
+                    Ok(extra_child) => {
+                        info!(
+                            lib = %ossl_path.display(),
+                            version = %ossl_ver,
+                            uid,
+                            "started bundled OpenSSL eCapture sidecar"
+                        );
+                        let lib_short = ossl_path
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("libssl.so")
+                            .to_string();
+                        let _ = tx.send(SessionRuntimeEvent::Agent(AgentEventWrapper(
+                            AgentEvent::Console {
+                                level: "info".into(),
+                                text: format!(
+                                    "已联动挂载应用自带 OpenSSL 库：{lib_short} ({})",
+                                    if ossl_ver.is_empty() { "auto" } else { &ossl_ver }
+                                ),
+                            },
+                        )));
+                        let _ = tx.send(SessionRuntimeEvent::Agent(AgentEventWrapper(
+                            AgentEvent::LibraryDetected {
+                                protocol: "tls".into(),
+                                library: if ossl_ver.is_empty() {
+                                    format!("{lib_short} (eBPF)")
+                                } else {
+                                    format!("{lib_short} ({ossl_ver})")
+                                },
+                                message: "bundled OpenSSL eCapture uprobe attached".into(),
+                                path: ossl_path.to_string_lossy().into_owned(),
+                            },
+                        )));
+                        shared.extra_children.lock().push(extra_child);
+                        let shared_ex = Arc::clone(&shared);
+                        let pkg_ex = options.target_package.clone();
+                        let tx_ex = tx.clone();
+                        if let Ok(eh) = thread::Builder::new()
+                            .name(format!("fricap-ecap-x{idx}"))
+                            .spawn(move || {
+                                run_extra_ecapture_tail(shared_ex, extra_jsonl, pkg_ex, tx_ex);
+                            })
+                        {
+                            extra_threads.push(eh);
+                        }
+                    }
+                    Err(e) => {
+                        warn!(lib = %ossl_path.display(), error = %e, "failed to start bundled OpenSSL sidecar");
+                        let _ = fs::remove_file(&extra_jsonl);
+                    }
+                }
+            }
+
+            if !boringssl_probes.is_empty() {
+                match UprobeTlsSidecar::start(
+                    boringssl_probes,
+                    uid,
+                    options.target_package.clone(),
+                    tx.clone(),
+                ) {
+                    Ok(sidecar) => {
+                        uprobe_sidecar = Some(sidecar);
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "failed to start BoringSSL uprobe TLS sidecar");
+                    }
+                }
+            }
+        }
+
         let shared_worker = Arc::clone(&shared);
         let target_pkg = options.target_package.clone();
         let do_spawn = options.spawn;
@@ -447,8 +678,56 @@ impl CaptureBackend for EcaptureBackend {
         Ok(Box::new(EcaptureHandle {
             shared,
             thread: Mutex::new(Some(handle)),
+            extra_threads: Mutex::new(extra_threads),
+            uprobe_sidecar: Mutex::new(uprobe_sidecar),
+            quic_guard: Mutex::new(quic_guard),
         }))
     }
+}
+
+fn run_extra_ecapture_tail(
+    shared: Arc<EcaptureShared>,
+    jsonl_path: PathBuf,
+    target_pkg: String,
+    tx: mpsc::UnboundedSender<SessionRuntimeEvent>,
+) {
+    let Ok(mut jsonl_file) = OpenOptions::new().read(true).open(&jsonl_path) else {
+        return;
+    };
+    let mut raw_buf = [0u8; 16 * 1024];
+    let mut line_acc: Vec<u8> = Vec::with_capacity(16 * 1024);
+    let mut seen_pids: BTreeSet<u32> = BTreeSet::new();
+
+    while !shared.stop_requested.load(Ordering::SeqCst) {
+        let read_bytes = jsonl_file.read(&mut raw_buf).unwrap_or(0);
+        if read_bytes > 0 {
+            line_acc.extend_from_slice(&raw_buf[..read_bytes]);
+            while let Some(nl) = line_acc.iter().position(|&b| b == b'\n') {
+                let raw_line: Vec<u8> = line_acc.drain(..=nl).collect();
+                let line = String::from_utf8_lossy(&raw_line).trim().to_string();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(ParsedEcapLine::Datalog { pid, event }) =
+                    parse_ecapture_jsonl_line(&line, false)
+                {
+                    if pid > 0 && seen_pids.insert(pid) {
+                        shared.attached_pids.lock().push(pid);
+                        let _ = tx.send(SessionRuntimeEvent::ProcessAttached {
+                            pid,
+                            name: target_pkg.clone(),
+                        });
+                    }
+                    let _ = tx.send(SessionRuntimeEvent::Agent(AgentEventWrapper(
+                        AgentEvent::Datalog(event),
+                    )));
+                }
+            }
+        } else {
+            thread::sleep(Duration::from_millis(60));
+        }
+    }
+    let _ = fs::remove_file(&jsonl_path);
 }
 
 #[allow(clippy::too_many_arguments)]

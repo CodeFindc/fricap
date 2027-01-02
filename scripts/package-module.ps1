@@ -71,12 +71,8 @@ if (-not (Test-Path $BinOut)) {
 }
 Copy-Item $BinOut (Join-Path $StageDir "bin\fricap")
 
-# Copy tcpdump binary if synced
-$TcpdumpName = if ($Arch -eq "x86_64") { "tcpdump_x86_64_android" } else { "tcpdump_arm64_android" }
-$TcpdumpSrc = Join-Path $AssetsSrc $TcpdumpName
-if (Test-Path $TcpdumpSrc) {
-    Copy-Item $TcpdumpSrc (Join-Path $StageDir "bin\tcpdump")
-}
+# Do NOT bundle legacy static tcpdump (hangs on Android 14-17; fricap uses /system/bin/tcpdump
+# and pure-Rust AF_PACKET capture directly).
 
 # Copy eCapture (eBPF uprobe backend) binary if present in local cache
 $EcapArchPattern = if ($Arch -eq "x86_64") { "*android-amd64*" } else { "*android-arm64*" }

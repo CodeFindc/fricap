@@ -56,6 +56,7 @@ export interface CaptureSessionOptions {
   tcpdump_bpf?: string | null;
   filter_infrastructure: boolean;
   duration_secs?: number | null;
+  quic_fallback_tcp?: boolean;
   note: string;
 }
 

@@ -251,6 +251,7 @@ impl AppState {
             backend,
         };
         st.reconcile_stale_running_sessions();
+        fricap_frida::cleanup_stale_quic_fallback_rules();
         Ok(st)
     }
 
@@ -305,10 +306,11 @@ impl AppState {
         Ok(())
     }
 
-    /// Resolves the bundled Android `tcpdump` binary without requiring symlinks
-    /// inside potentially read-only module directories.
+    /// Resolves the best Android `tcpdump` binary (preferring `/system/bin/tcpdump` on modern
+    /// Android 14-17 where legacy static binaries may hang, falling back to bundled tcpdump).
     pub fn resolve_tcpdump_binary(&self) -> Option<PathBuf> {
         let candidates = [
+            PathBuf::from("/system/bin/tcpdump"),
             self.assets_dir.join("tcpdump_arm64_android"),
             self.assets_dir
                 .parent()

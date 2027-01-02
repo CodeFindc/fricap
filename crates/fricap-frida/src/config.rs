@@ -317,6 +317,8 @@ pub struct CaptureSessionOptions {
     #[serde(default)]
     pub duration_secs: Option<u64>,
     #[serde(default)]
+    pub quic_fallback_tcp: bool,
+    #[serde(default)]
     pub note: String,
 }
 
@@ -339,6 +341,7 @@ impl Default for CaptureSessionOptions {
             tcpdump_bpf: None,
             filter_infrastructure: true,
             duration_secs: None,
+            quic_fallback_tcp: false,
             note: String::new(),
         }
     }

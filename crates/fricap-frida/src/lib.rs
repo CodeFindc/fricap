@@ -4,6 +4,8 @@ pub mod handshake;
 pub mod probe;
 pub mod backend;
 pub mod ecapture_backend;
+pub mod elf_scanner;
+pub mod uprobe_tls;
 
 #[cfg(all(feature = "frida-devkit", target_os = "android"))]
 pub mod real_backend;
@@ -16,4 +18,7 @@ pub use handshake::{
 };
 pub use probe::{LibraryHint, ProbeReport, probe_apk_bytes, probe_package_installed, probe_pid_maps};
 pub use backend::{CaptureBackend, CaptureHandle, SessionRuntimeEvent};
-pub use ecapture_backend::{EcaptureBackend, detect_ecapture_binary, detect_ebpf_uprobe_support};
+pub use ecapture_backend::{
+    cleanup_stale_quic_fallback_rules, detect_ebpf_uprobe_support, detect_ecapture_binary,
+    EcaptureBackend,
+};
